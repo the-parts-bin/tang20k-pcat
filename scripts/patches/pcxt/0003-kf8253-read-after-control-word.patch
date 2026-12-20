@@ -1,0 +1,35 @@
+KF8253: a read after a control word returns the count, not 0
+
+A control word stops a counter until its new count is written, but the
+8253/8254 keeps the count it had, and a read in between returns it. KF8253
+cleared the readable count with the counter. Second Reality times one screen
+frame by reloading counter 0 at a retrace, then at the next one writing a
+mode word (out 43h,36h) and reading port 40h twice: it read 0, computed a
+frame time of 0, and ran its frame timer at 18.2 Hz, the demo about four
+times too slowly. The internal count is still cleared, as the loading of
+the new count in modes 2 and 3 expects.
+
+sim: make pit-cwread (fails before, passes after).
+
+diff -ruN a/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Counter.sv b/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Counter.sv
+--- a/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Counter.sv	2026-11-13 09:00:26.621222080 +0100
++++ b/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Counter.sv	2026-11-13 09:00:26.622101764 +0100
+@@ -457,11 +457,14 @@
+             count_latched <= 17'b0_0000_0000_0000_0000;
+         end
+         else if (start_counting == 1'b0) begin
++            // A control word stops the counter until its new count is
++            // written, but the chip keeps the count it had: a read in
++            // between returns it, not 0. Second Reality times a frame that
++            // way (a mode word, then two reads of port 40h); with 0 its
++            // frame timer ran at 18.2 Hz. count itself is cleared, as the
++            // loading of the new count expects.
+             count <= 17'b0_0000_0000_0000_0000;
+-            if (count_latched_flag == 1'b0)
+-                count_latched <= 17'b0_0000_0000_0000_0000;
+-            else
+-                count_latched <= count_latched;
++            count_latched <= count_latched;
+         end
+         else if (start_counting & count_edge) begin
+             count <= count_next;

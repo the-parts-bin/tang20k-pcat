@@ -1,0 +1,338 @@
+// cpu386 microcode: reset, instruction fetch and dispatch, prefixes, the
+// effective address, operand loads and stores, the stack, faults and
+// interrupts.
+//
+// Conventions for subroutines:
+//   Z      the operand width (the opcode's w bit and the operand size, unless
+//          the entry changes it with SETZ_*)
+//   T      an effective address offset (ea), the stack pointer (push/pop)
+//   SEG    the segment of the access (ea sets the default, prefixes override)
+//   MDR    the operand (ld_rm, rdmem) or the data to store (st_rm, wrmem)
+//   ADDR   the linear address of the last memory operand (st_rm writes there)
+
+// ---------------------------------------------------------------------------
+// Reset: real mode, CS:EIP F000:FFF0 with CS's base at FFFF0000
+
+reset:  T = PASS.32(0xFFFF)
+        RF[LIM_ES] = PASS.32(T)
+        RF[LIM_CS] = PASS.32(T)
+        RF[LIM_SS] = PASS.32(T)
+        RF[LIM_DS] = PASS.32(T)
+        RF[LIM_FS] = PASS.32(T)
+        RF[LIM_GS] = PASS.32(T)
+        RF[LIM_LDT] = PASS.32(T)
+        RF[LIM_TR] = PASS.32(T)
+        RF[GDT_LIM] = PASS.32(T)
+        RF[IDT_LIM] = PASS.32(0x3FF)
+        T = PASS.32(ZERO)
+        RF[SEL_ES] = PASS.32(T)
+        RF[SEL_SS] = PASS.32(T)
+        RF[SEL_DS] = PASS.32(T)
+        RF[SEL_FS] = PASS.32(T)
+        RF[SEL_GS] = PASS.32(T)
+        RF[SEL_LDT] = PASS.32(T)
+        RF[SEL_TR] = PASS.32(T)
+        RF[BASE_ES] = PASS.32(T)
+        RF[BASE_SS] = PASS.32(T)
+        RF[BASE_DS] = PASS.32(T)
+        RF[BASE_FS] = PASS.32(T)
+        RF[BASE_GS] = PASS.32(T)
+        RF[BASE_LDT] = PASS.32(T)
+        RF[BASE_TR] = PASS.32(T)
+        RF[GDT_BASE] = PASS.32(T)
+        RF[IDT_BASE] = PASS.32(T)
+        RF[CR2] = PASS.32(T)
+        RF[CR3] = PASS.32(T)
+// (all the general registers: they have a copy, which must agree)
+        RF[EAX] = PASS.32(T)
+        RF[ECX] = PASS.32(T)
+        RF[EBX] = PASS.32(T)
+        RF[ESP] = PASS.32(T)
+        RF[EBP] = PASS.32(T)
+        RF[ESI] = PASS.32(T)
+        RF[EDI] = PASS.32(T)
+        RF[EDX] = PASS.32(0x0308)
+        RF[SEL_CS] = PASS.16(-4096)
+        T = PASS.32(-1)
+        T = ANDN.32(T, 0xFFFF)
+        RF[BASE_CS] = PASS.32(T)
+        FP = OR.32(T, -16)
+        _ = PASS.32(-1); LDFLIM
+        end
+
+// ---------------------------------------------------------------------------
+// Instruction fetch: the opcode byte, then its entry from the dispatch table
+
+// (the opcode table is read with the byte at FP each clock: the fetch
+// dispatches in its first clock when FP was there a clock before)
+// (EIP0 is the hardware's, set by NEWINST; an instruction's last
+// microinstruction usually dispatches the next itself: the fused fetch)
+fetch:  NEWINST; FETCH.8; LDOP; dispatch
+
+@op 26,2E,36,3E,64,65 lock
+pfx_seg: PFX_SEG; FETCH.8; LDOP; dispatch
+@op 66 lock
+pfx_os: PFX_OS; FETCH.8; LDOP; dispatch
+@op 67 lock
+pfx_as: PFX_AS; FETCH.8; LDOP; dispatch
+@op F0 lock
+pfx_lock: PFX_LOCK; FETCH.8; LDOP; dispatch
+@op F2,F3 lock
+pfx_rep: PFX_REP; FETCH.8; LDOP; dispatch
+@op 0F lock
+esc0f:  FETCH.8; LDOP; EXT0F; dispatch
+
+// ---------------------------------------------------------------------------
+// Faults: restart the instruction (FP back to its start) and interrupt.
+// Each loads the vector, then falls into fault.
+
+.default ud
+ud:     RF[VEC] = PASS.32(6)
+// While another exception is being delivered: a double fault (#DF,
+// error code 0) or, during a double fault's, a shutdown (the chipset
+// resets the CPU, as an AT's does)
+fault:  if SHUT goto shutdown
+        if DFLT goto dfault
+fault_go: R = RF[EIP0]; FAULTSET
+        FP = PASS.32(R); R = RF[ESP0]; if !SPSV goto intr
+        RF[ESP] = PASS.32(R); goto intr
+dfault: RF[ERRC] = PASS.32(ZERO)
+        RF[VEC] = PASS.32(0x108)
+        goto fault_go
+shutdown: SHUTDOWN
+        goto shutdown
+
+// Save ESP for a fault in an instruction that pushes more than once
+savesp: R = RF[ESP]
+        RF[ESP0] = PASS.32(R); SAVESP; ret
+
+// A limit check failed: #SS for the stack segment, else #GP
+limfault: if SEGSS goto ssfault
+gpfault: RF[ERRC] = PASS.32(ZERO)
+        goto gp_e
+ssfault: RF[ERRC] = PASS.32(ZERO)
+        RF[VEC] = PASS.32(0x10C)
+        goto fault
+divfault: RF[VEC] = PASS.32(0)
+        goto fault
+bndfault: RF[VEC] = PASS.32(5)
+        goto fault
+
+// ---------------------------------------------------------------------------
+// Interrupt in real mode: vector in VEC, FP the address to return to.
+// Pushes FLAGS, CS, IP (16-bit), clears IF and TF, jumps through the IVT.
+
+// Interrupts at an instruction boundary: the single-step trap, NMI, INTR
+// (the vector from an interrupt acknowledge)
+irq:    if TFT goto irq_tf
+        if NMIP goto irq_nmi
+        IN.8; INTA
+        RF[VEC] = PASS.32(MDR); goto intr
+irq_tf: RF[VEC] = PASS.32(1); TFTCLR
+        goto intr
+irq_nmi: RF[VEC] = PASS.32(2); NMITAKE
+        goto intr
+
+// The vector is read before the pushes (which may overwrite it).
+intr:   if PE goto intr_pm
+        R = RF[VEC]; SETZ_16
+        T = AND.32(R, 0xFF)
+        T = ADD.32(T, T)
+        T = ADD.32(T, T); R = RF[IDT_BASE]
+        ADDR = ADD.32(R, T)
+        RD.16; ADDR = ADD.32(ADDR, 2)
+        RF[TMP6] = PASS.32(MDR)
+        RD.16; R = RF[BASE_CS]
+        RF[TMP5] = PASS.32(MDR)
+        T = SUB.32(FP, R)
+        RF[TMP7] = PASS.32(T)
+        MDR = PASS.16(FLAGS); call pushz
+        R = RF[SEL_CS]; INTFL
+        MDR = PASS.16(R); call pushz
+        R = RF[TMP7]
+        MDR = PASS.16(R); call pushz
+        R = RF[TMP5]; SIDX_CS
+        MDR = PASS.32(R); call ldseg_r
+        R = RF[TMP6]
+        T = PASS.32(R); R = RF[BASE_CS]
+        FP = ADD.32(R, T); end
+
+// ---------------------------------------------------------------------------
+// Load a segment register in real mode: MDR the selector, SIDX the register
+
+ldseg_r: RF[SEL:SIDX], T = PASS.16(MDR)
+        T = ADD.32(T, T)
+        T = ADD.32(T, T)
+        T = ADD.32(T, T)
+        RF[BASE:SIDX], T = ADD.32(T, T); if !REGCS ret
+// CS: the fetch limit
+        R = RF[LIM_CS]
+        _ = ADD.32(R, T); LDFLIM; ret
+
+// ---------------------------------------------------------------------------
+// The effective address of the ModRM (and SIB) byte: offset in T, the
+// default segment in SEG. #UD for a register operand.
+
+ea:     R = RF[RM].32; switch EA ea_tbl
+
+.align 64
+ea_tbl:
+// 16-bit addressing, mod 0
+        R = RF[EBX]; SEGDS; goto e16_si
+        R = RF[EBX]; SEGDS; goto e16_di
+        R = RF[EBP]; SEGSS; goto e16_si
+        R = RF[EBP]; SEGSS; goto e16_di
+        R = RF[ESI]; SEGDS; goto e16_r
+        R = RF[EDI]; SEGDS; goto e16_r
+        FETCH.16; SEGDS; goto e16_d
+        R = RF[EBX]; SEGDS; goto e16_r
+// mod 1: disp8
+        R = RF[EBX]; SEGDS; FETCHS; goto e16_si_d
+        R = RF[EBX]; SEGDS; FETCHS; goto e16_di_d
+        R = RF[EBP]; SEGSS; FETCHS; goto e16_si_d
+        R = RF[EBP]; SEGSS; FETCHS; goto e16_di_d
+        R = RF[ESI]; SEGDS; FETCHS; goto e16_rd
+        R = RF[EDI]; SEGDS; FETCHS; goto e16_rd
+        R = RF[EBP]; SEGSS; FETCHS; goto e16_rd
+        R = RF[EBX]; SEGDS; FETCHS; goto e16_rd
+// mod 2: disp16
+        R = RF[EBX]; SEGDS; FETCH.16; goto e16_si_d
+        R = RF[EBX]; SEGDS; FETCH.16; goto e16_di_d
+        R = RF[EBP]; SEGSS; FETCH.16; goto e16_si_d
+        R = RF[EBP]; SEGSS; FETCH.16; goto e16_di_d
+        R = RF[ESI]; SEGDS; FETCH.16; goto e16_rd
+        R = RF[EDI]; SEGDS; FETCH.16; goto e16_rd
+        R = RF[EBP]; SEGSS; FETCH.16; goto e16_rd
+        R = RF[EBX]; SEGDS; FETCH.16; goto e16_rd
+// mod 3: a register
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+// 32-bit addressing (R the r/m register, read by the caller; a fetched
+// displacement added as it is fetched), mod 0
+        T = PASS.32(R); SEGDS; ret
+        T = PASS.32(R); SEGDS; ret
+        T = PASS.32(R); SEGDS; ret
+        T = PASS.32(R); SEGDS; ret
+        FETCH.8; LDSIB; R = RF[SINDEX].32; LDTBASE; goto sib
+        FETCH.32; SEGDS; T = ADD.32(MDR, 0); ret
+        T = PASS.32(R); SEGDS; ret
+        T = PASS.32(R); SEGDS; ret
+// mod 1: disp8
+        T = ADD.32(MDR, R); SEGDS; FETCHS; ret
+        T = ADD.32(MDR, R); SEGDS; FETCHS; ret
+        T = ADD.32(MDR, R); SEGDS; FETCHS; ret
+        T = ADD.32(MDR, R); SEGDS; FETCHS; ret
+        FETCH.8; LDSIB; R = RF[SINDEX].32; LDTBASE; goto sib
+        T = ADD.32(MDR, R); SEGSS; FETCHS; ret
+        T = ADD.32(MDR, R); SEGDS; FETCHS; ret
+        T = ADD.32(MDR, R); SEGDS; FETCHS; ret
+// mod 2: disp32
+        T = ADD.32(MDR, R); SEGDS; FETCH.32; ret
+        T = ADD.32(MDR, R); SEGDS; FETCH.32; ret
+        T = ADD.32(MDR, R); SEGDS; FETCH.32; ret
+        T = ADD.32(MDR, R); SEGDS; FETCH.32; ret
+        FETCH.8; LDSIB; R = RF[SINDEX].32; LDTBASE; goto sib
+        T = ADD.32(MDR, R); SEGSS; FETCH.32; ret
+        T = ADD.32(MDR, R); SEGDS; FETCH.32; ret
+        T = ADD.32(MDR, R); SEGDS; FETCH.32; ret
+// mod 3
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+
+e16_si: T = PASS.32(R); R = RF[ESI]; goto e16_add
+e16_di: T = PASS.32(R); R = RF[EDI]; goto e16_add
+e16_si_d: T = ADD.32(R, MDR); R = RF[ESI]; goto e16_add
+e16_di_d: T = ADD.32(R, MDR); R = RF[EDI]
+e16_add: T = ADD.16(R, T); ret
+e16_r:  T = PASS.16(R); ret
+e16_rd: T = ADD.16(R, MDR); ret
+e16_d:  T = PASS.16(MDR); ret
+
+// SIB: base + index scaled (ADDSC; no index: nothing), the segment by the
+// base (SEGSIB), then the displacement of mod 1 and 2; no base (base 5 with
+// mod 0): disp32. R the index and T the base, read as the SIB byte was
+// fetched (LDTBASE)
+sib:    T = ADDSC.32(T, R); SEGSIB; if MOD0B ret
+        switch SIBM sib_disp
+// The displacement by the mode (3: none with no base: the index alone);
+// 4-7: no index with a scale, the 386 scales the base
+.align 8
+sib_disp: ret
+        FETCHS; T = ADD.32(MDR, T); ret
+sib_d32: FETCH.32; T = ADD.32(MDR, T); ret
+        T = ADDSC.32(ZERO, R); goto sib_d32
+        R = RF[SBASE].32; goto sib_ni
+        R = RF[SBASE].32; goto sib_ni
+        R = RF[SBASE].32; goto sib_ni
+        R = RF[SBASE].32; goto sib_ni
+// (R the base)
+sib_ni: T = PASS.32(R); if BASENONE goto sib_nn
+        switch SS sib_sc2
+sib_nn: FETCH.32; T = ADD.32(MDR, 0); ret
+.align 4
+sib_sc2: switch MOD sib_mod
+        T = ADD.32(T, T); switch MOD sib_mod
+        T = ADD.32(T, T); goto sib_y2
+        T = ADD.32(T, T)
+sib_y4: T = ADD.32(T, T)
+sib_y2: T = ADD.32(T, T); switch MOD sib_mod
+.align 4
+sib_mod: ret
+        FETCHS; T = ADD.32(MDR, T); ret
+        goto sib_d32
+        goto ud
+
+// ---------------------------------------------------------------------------
+// Operands
+
+// MDR = the r/m operand (width Z); for memory ADDR is its linear address
+// (callea: a register with LOCK is #UD, the table's register entries)
+ld_rm:  R = RF[RM].Z; callea ea_tbl
+        MDR = PASS.Z(R); ret
+// MDR = the Z-wide operand at SEG:T, ADDR its linear address
+rdmem:  CHKR; RD.Z; ret
+// The same with R read already (in the ModRM fetch); a register with LOCK
+// is #UD (the table's register entries)
+ld_rm2: MDR = PASS.Z(R); if MOD3NL ret
+        R = RF[RM].32; callsw EA ea_tbl
+        CHKR; RD.Z; ret
+
+// Store MDR to the r/m operand loaded by ld_rm
+st_rm:  if MOD3 goto st_rm_r
+        WR.Z; CHKWA; ret
+st_rm_r: RF[RM].Z = PASS.Z(MDR); ret
+st_rm_e: if MOD3 goto st_rm_re
+        WR.Z; CHKWA; end
+st_rm_re: RF[RM].Z = PASS.Z(MDR); end
+
+// Store MDR (width Z) at SEG:T
+wrmem:  CHKW; WR.Z; ret
+wrmem_e: CHKW; WR.Z; end
+
+// ---------------------------------------------------------------------------
+// The stack (width Z, SS's B bit for the stack pointer)
+
+// Push MDR
+// (PUSHPREP: T = ESP less the bytes, from the registers' copy; SS)
+pushz:  PUSHPREP
+        CHKW; WR.Z; RF[ESP] = PASS.SS(T); ret
+pushz_e: PUSHPREP
+        CHKW; WR.Z; RF[ESP] = PASS.SS(T); end
+
+// Pop into MDR; T = the new stack pointer (not yet written back)
+popz:   LDTSP
+popt2:  CHKR; RD.Z; T = ADD.SS(T, SZW); ret
+// The same from the stack pointer in T
+popt:   SEGSS_F; goto popt2

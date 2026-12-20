@@ -1,0 +1,133 @@
+pm1
+0010
+pm
+sgdt 007700001000
+sidt 017F00002000
+cr0 00000011
+smsw 0011
+cr3 12345000
+cr2 ABCD1234
+seg 18: CAFEBABE
+accessed: 93
+-- es:[ffe] dword
+  exc 0D err 00000000 at 0008:000F0271
+-- es:[ffc] dword
+00000000
+-- es:[1000] byte
+  exc 0D err 00000000 at 0008:000F02DE
+-- read-only read
+-- read-only write
+  exc 0D err 00000000 at 0008:000F0347
+-- read-only add
+  exc 0D err 00000000 at 0008:000F037C
+-- expdown 16 [f00f]
+  exc 0D err 00000000 at 0008:000F03B5
+-- expdown 16 [f010]
+-- expdown 16 [fffe] word
+-- expdown 16 [ffff] word
+  exc 0D err 00000000 at 0008:000F0465
+-- expdown 16 [10000]
+  exc 0D err 00000000 at 0008:000F049E
+-- expdown big [ffefffff]
+  exc 0D err 00000000 at 0008:000F04DA
+-- expdown big [fff00fff]
+  exc 0D err 00000000 at 0008:000F0516
+-- expdown big [fff01000]
+-- expdown big [fffffffc] dword
+-- expdown big [fffffffd] dword
+  exc 0D err 00000000 at 0008:000F05D6
+-- null ds then read
+  exc 0D err 00000000 at 0008:000F060B
+-- null ss
+  exc 0D err 00000000 at 0008:000F063A
+-- ss read-only
+  exc 0D err 00000020 at 0008:000F0666
+-- ss rpl 1
+  exc 0D err 00000010 at 0008:000F068E
+-- ds not present
+  exc 0B err 00000040 at 0008:000F06BC
+-- ss not present
+  exc 0C err 00000040 at 0008:000F06EA
+-- ds beyond gdt
+  exc 0D err 00000078 at 0008:000F0717
+-- ds = code exec-only
+  exc 0D err 00000048 at 0008:000F074A
+-- ds = ldt descriptor
+  exc 0D err 00000050 at 0008:000F077D
+-- es = readable code, read
+-- es = readable code, write
+  exc 0D err 00000000 at 0008:000F07F6
+-- cs: write
+  exc 0D err 00000000 at 0008:000F081F
+-- ds dpl 3 from cpl 0
+-- ds = conforming code
+-- big data [fffc] dword
+-- big data [fffd] dword
+  exc 0D err 00000000 at 0008:000F0912
+-- lldt
+0050
+-- ldt seg
+11223344
+-- ldt [200]
+  exc 0D err 00000000 at 0008:000F09AE
+-- lar
+sel 0000 lar 5A5A5A5A - lsl 5A5A5A5A - verr  - verw  -
+sel 0008 lar 00C09B00 z lsl FFFFFFFF z verr  z verw  -
+sel 0010 lar 00C09300 z lsl FFFFFFFF z verr  z verw  z
+sel 0018 lar 00009300 z lsl 00000FFF z verr  z verw  z
+sel 0020 lar 00009100 z lsl 00000FFF z verr  z verw  -
+sel 0028 lar 00009700 z lsl 0000F00F z verr  z verw  z
+sel 0038 lar 00009A00 z lsl 0000FFFF z verr  z verw  -
+sel 0040 lar 00001200 z lsl 0000FFFF z verr  z verw  z
+sel 0048 lar 00C09800 z lsl FFFFFFFF z verr  - verw  -
+sel 0050 lar 00008200 z lsl 00000017 z verr  - verw  -
+sel 005B lar 00C0F300 z lsl FFFFFFFF z verr  z verw  z
+sel 0060 lar 00C09F00 z lsl FFFFFFFF z verr  z verw  -
+sel 0070 lar 00008900 z lsl 00000067 z verr  - verw  -
+sel 0078 lar 5A5A5A5A - lsl 5A5A5A5A - verr  - verw  -
+sel 000C lar 00009300 z lsl 000001FF z verr  z verw  z
+sel 000F lar 5A5A5A5A - lsl 5A5A5A5A - verr  - verw  -
+arpl 0013 z 0013 -
+-- div 0
+  exc 00 err EEEEEEEE at 0008:000F0AAC
+-- ud2
+  exc 06 err EEEEEEEE at 0008:000F0ACB
+-- int3
+  exc 03 err EEEEEEEE at 0008:000F0AEC
+-- int 41 (trap gate)
+  exc 0D err 0000020A at 0008:000F0B1A
+-- into
+  exc 04 err EEEEEEEE at 0008:000F0B40
+-- bound
+  exc 05 err EEEEEEEE at 0008:000F0B78
+-- int 2f beyond idt
+  exc 0D err 000003FA at 0008:000F0BA9
+-- iret pushed
+back from iret
+-- 16-bit code
+2345
+back in 32-bit code
+-- far call 16-bit, retf
+in 16-bit code
+returned
+-- cs exec-only read
+  exc 0D err 00000000 at 0048:000F0CAC
+-- jmp to data selector
+  exc 0D err 00000010 at 0008:000F0CE7
+-- jmp beyond cs limit
+  exc 0D err 00000000 at 0008:000F0D1B
+-- o32 near jmp beyond cs limit
+  exc 0D err 00000000 at 0038:00000ED3
+-- jmp to not present
+  exc 0D err 00000040 at 0008:000F0D8B
+-- jmp to conforming code
+0060
+-- ltr
+0070 busy: 8B
+-- ltr again (busy)
+  exc 0D err 00000070 at 0008:000F0E52
+-- lock nop
+  exc 06 err EEEEEEEE at 0008:000F0E77
+-- mov to cr1
+  exc 06 err EEEEEEEE at 0008:000F0E9D
+done

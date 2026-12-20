@@ -1,0 +1,10 @@
+irq
+sti
+  irq 20
+after sti
+  irq 20
+after hlt
+  irq 20
+0000 cx after rep movsb
+  nmi
+after nmi

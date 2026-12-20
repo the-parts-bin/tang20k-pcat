@@ -1,0 +1,69 @@
+// cpu386 microcode: paging.
+//
+// A TLB miss (or a write to a page whose TLB entry is not dirty, or an
+// access the entry does not allow) traps here from the microinstruction
+// that made the access, with the walk's accesses physical. T, MDR, ADDR and
+// R are kept and put back, then "tret" runs that microinstruction again.
+
+tlbmiss: RF[W_R] = PASS.32(R)
+        RF[W_T] = PASS.32(T)
+        RF[W_MDR] = PASS.32(MDR)
+        RF[W_ADDR] = PASS.32(ADDR); R = RF[CR3]
+        ADDR = PWA0.32(R)
+        RD.32
+        T = PASS.32(MDR)
+        if !T0B goto pf_np
+        RF[W_PDE] = PASS.32(T)
+        ADDR = PWA1.32(T)
+        RD.32
+        RF[W_PTE], T = PASS.32(MDR); R = RF[W_PDE]
+        if !T0B goto pf_np
+// U and W of the PDE and the PTE together
+        T = OR.32(R, -7); R = RF[W_PTE]
+        T = AND.32(T, R)
+        if !TU goto tm_sup
+        if !T2 goto pf_prot
+        if TW goto tm_w
+        goto tm_ok
+tm_w:   if !T1 goto pf_prot
+        goto tm_d
+tm_sup: if !TW goto tm_ok
+// A write: A and D set
+tm_d:   MDR = OR.32(R, 0x60)
+        T = OR.32(T, 0x40)
+        WR.8; goto tm_pde
+tm_ok:  MDR = OR.32(R, 0x20)
+        WR.8
+// The PDE's A bit, once the translation has succeeded (a page fault leaves
+// both entries as they were, as on the 386: test386's test 11h)
+tm_pde: RF[W_PTE] = PASS.32(T); R = RF[CR3]
+        ADDR = PWA0.32(R); R = RF[W_PDE]
+        MDR = OR.32(R, 0x20)
+        WR.8; R = RF[W_PTE]
+        T = PASS.32(R)
+tm_fill: _ = PASS.32(T); TLBWR
+        R = RF[W_T]
+        T = PASS.32(R); R = RF[W_MDR]
+        MDR = PASS.32(R); R = RF[W_ADDR]
+        ADDR = PASS.32(R); R = RF[W_R]
+        tret
+
+// A page fault: CR2 the address, the error code {user, write, present}
+pf_prot: RF[ERRC] = PASS.32(ONE); goto pf
+pf_np:  RF[ERRC] = PASS.32(ZERO)
+pf:     PHYSOFF; R = RF[ERRC]
+        RF[CR2] = TLA.32()
+        T = PASS.32(R); if !TW goto pf_u
+        T = OR.32(T, 2)
+pf_u:   if !TU goto pf_e
+        T = OR.32(T, 4)
+pf_e:   RF[ERRC] = PASS.32(T)
+        RF[VEC] = PASS.32(0x10E)
+        goto fault
+
+// Flush the TLB (MOV to CR0 and CR3)
+tlb_flush: _ = PASS.32(4096); TLBFLUSH
+        T = PASS.32(4096)
+        ADDR = PASS.32(ZERO)
+tf_lp:  TLBINV; ADDR = ADD.32(ADDR, T); if !ADDR20 goto tf_lp
+        ret

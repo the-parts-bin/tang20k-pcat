@@ -1,0 +1,293 @@
+// cpu386 microcode: system instructions.
+
+// ---------------------------------------------------------------------------
+// 0F 01: SGDT, SIDT, LGDT, LIDT, SMSW, LMSW
+
+@op 0F01
+grp7:   FETCH.8; LDMODRM; switch REG grp7_t
+.align 8
+grp7_t: goto sxdt
+        goto sxdt
+        goto lxdt
+        goto lxdt
+        goto smsw
+        goto ud
+        goto lmsw
+        goto ud
+
+// SGDT, SIDT: the limit, then the base (24 bits with a 16-bit operand size)
+sxdt:   if MOD3 goto ud
+        R = RF[RM].32; callsw EA ea_tbl
+        R = RF[GDT_LIM]; SETZ_16; if !REGB0 goto sxdt1
+        R = RF[IDT_LIM]
+sxdt1:  MDR = PASS.16(R); call wrmem
+        T = ADD.AS(T, 2)
+        R = RF[GDT_BASE]; SETZ_32; if !REGB0 goto sxdt2
+        R = RF[IDT_BASE]
+sxdt2:  MDR = PASS.32(R); if OS32 goto wrmem_e
+        MDR = AND.32(R, 0x00FFFFFF)
+        goto wrmem_e
+
+lxdt:   if !CPL0 goto gpfault
+        if MOD3 goto ud
+        R = RF[RM].32; callsw EA ea_tbl
+        SETZ_16; call rdmem
+        RF[TMP0] = AND.32(MDR, 0xFFFF)  // (the limit, zero-extended)
+        T = ADD.AS(T, 2); SETZ_32
+        call rdmem
+        if OS32 goto lxdt1
+        MDR = AND.32(MDR, 0x00FFFFFF)
+lxdt1:  R = RF[TMP0]; if REGB0 goto lidt1
+        RF[GDT_BASE] = PASS.32(MDR)
+        RF[GDT_LIM] = PASS.32(R); end
+lidt1:  RF[IDT_BASE] = PASS.32(MDR)
+        RF[IDT_LIM] = PASS.32(R); end
+
+smsw:   if MOD3 goto smsw_r
+        R = RF[RM].32; callsw EA ea_tbl
+        MDR = PASS.16(CR0); SETZ_16; goto wrmem_e
+smsw_r: RF[RM].OS = PASS.OS(CR0); end
+
+// LMSW: MP, EM, TS and PE (which it cannot clear)
+lmsw:   if !CPL0 goto gpfault
+        SETZ_16; call ld_rm
+        T = ANDN.32(CR0, 14)
+        MDR = AND.32(MDR, 15)
+        CR0 = OR.32(T, MDR); end
+
+// ---------------------------------------------------------------------------
+// MOV to and from CR0, CR2, CR3, the debug and test registers (level 0)
+
+@op 0F20
+movrc:  FETCH.8; LDMODRM; if !CPL0 goto gpfault
+        switch REG movrc_t
+.align 8
+movrc_t: RF[RM].32 = PASS.32(CR0); end
+        goto ud
+        R = RF[CR2]; goto movrc2
+        R = RF[CR3]; goto movrc2
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+movrc2: RF[RM].32 = PASS.32(R); end
+@op 0F22
+movcr:  FETCH.8; LDMODRM; if !CPL0 goto gpfault
+        R = RF[RM].32; switch REG movcr_t
+.align 8
+movcr_t: CR0 = PASS.32(R); goto movcr_f
+        goto ud
+        RF[CR2] = PASS.32(R); end
+        RF[CR3] = PASS.32(R); goto movcr_f
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+
+movcr_f: call tlb_flush
+        end
+@op 0F21
+movrd:  FETCH.8; LDMODRM; if !CPL0 goto gpfault
+        switch REG movrd_t
+.align 8
+movrd_t: R = RF[DR0]; goto movrc2
+        R = RF[DR1]; goto movrc2
+        R = RF[DR2]; goto movrc2
+        R = RF[DR3]; goto movrc2
+        R = RF[DR6]; goto movrc2
+        R = RF[DR7]; goto movrc2
+        R = RF[DR6]; goto movrc2
+        R = RF[DR7]; goto movrc2
+@op 0F23
+movdr:  FETCH.8; LDMODRM; if !CPL0 goto gpfault
+        R = RF[RM].32; switch REG movdr_t
+.align 8
+movdr_t: RF[DR0] = PASS.32(R); end
+        RF[DR1] = PASS.32(R); end
+        RF[DR2] = PASS.32(R); end
+        RF[DR3] = PASS.32(R); end
+        RF[DR6] = PASS.32(R); end
+        RF[DR7] = PASS.32(R); end
+        RF[DR6] = PASS.32(R); end
+        RF[DR7] = PASS.32(R); end
+@op 0F24
+movrt:  FETCH.8; LDMODRM; if !CPL0 goto gpfault
+        switch REG movrt_t
+.align 8
+movrt_t: goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        R = RF[TR6]; goto movrc2
+        R = RF[TR7]; goto movrc2
+@op 0F26
+movtr:  FETCH.8; LDMODRM; if !CPL0 goto gpfault
+        R = RF[RM].32; switch REG movtr_t
+.align 8
+movtr_t: goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        RF[TR6] = PASS.32(R); end
+        RF[TR7] = PASS.32(R); end
+
+// ---------------------------------------------------------------------------
+// 0F 00: SLDT, STR, LLDT, LTR, VERR, VERW (protected mode only)
+
+@op 0F00
+grp6:   FETCH.8; LDMODRM; if !PE goto ud
+        if VM goto ud
+        switch REG grp6_t
+.align 8
+grp6_t: R = RF[SEL_LDT]; goto sxr
+        R = RF[SEL_TR]; goto sxr
+        goto lldt
+        goto ltr
+        goto verr
+        goto verw
+        goto ud
+        goto ud
+
+// SLDT, STR: 16 bits to memory, zero-extended to a 32-bit register
+sxr:    RF[TMP0] = PASS.16(R); SETZ_16; if MOD3 goto sxr_r
+        R = RF[RM].32; callsw EA ea_tbl
+        R = RF[TMP0]
+        MDR = PASS.16(R); goto wrmem_e
+sxr_r:  RF[RM].OS = PASS.OS(R); end
+
+lldt:   if !CPL0 goto gpfault
+        SETZ_16; call ld_rm
+        call lldt_sel
+        end
+// Load LDTR with the selector in MDR
+lldt_sel: RF[TMP8] = PASS.32(MDR)
+        _ = ANDN.16(MDR, 3)
+        if LZ goto lldt0
+        _ = AND.32(MDR, 4)
+        if !LZ goto gp_sel
+        call desc_rd
+        if T4 goto gp_sel
+        if T3 goto gp_sel
+        if T2 goto gp_sel
+        if !T1 goto gp_sel
+        if T0B goto gp_sel
+        if !T7 goto np_sel
+        call desc_lim
+        RF[LIM_LDT] = PASS.32(T); R = RF[TMP9]
+        RF[BASE_LDT] = PASS.32(R); R = RF[TMP8]
+        RF[SEL_LDT] = PASS.16(R); R = RF[TMP11]
+        RF[ATTR_LDT] = PASS.32(R); ret
+// A null selector: no LDT (its limit 0 makes every LDT selector fault)
+lldt0:  RF[SEL_LDT] = PASS.16(MDR)
+        RF[LIM_LDT] = PASS.32(ZERO); ret
+
+// LTR: an available TSS in the GDT, which becomes busy
+ltr:    if !CPL0 goto gpfault
+        SETZ_16; call ld_rm
+        RF[TMP8] = PASS.32(MDR)
+        _ = ANDN.16(MDR, 3)
+        if LZ goto gpfault
+        _ = AND.32(MDR, 4)
+        if !LZ goto gp_sel
+        call desc_rd
+        if T4 goto gp_sel
+        if T2 goto gp_sel
+        if T1 goto gp_sel
+        if !T0B goto gp_sel
+        if !T7 goto np_sel
+        R = RF[TMP11]
+        RF[TMP11], MDR = OR.32(R, 2); R = RF[TMP12]
+        ADDR = ADD.32(R, 5)
+        WR.8
+        call desc_lim
+        RF[LIM_TR] = PASS.32(T); R = RF[TMP9]
+        RF[BASE_TR] = PASS.32(R); R = RF[TMP8]
+        RF[SEL_TR] = PASS.16(R); R = RF[TMP11]
+        RF[ATTR_TR] = PASS.32(R); end
+
+// VERR, VERW: ZF if the segment can be read (written) at the CPL and RPL
+verr:   SETZ_16; call ld_rm
+        _ = ANDN.16(MDR, 3)
+        if LZ goto zf0_end
+        call desc_rd
+        if !T4 goto zf0_end
+        if !T3 goto ver_dpl
+        if !T1 goto zf0_end
+        if T2 goto zf1_end
+ver_dpl: if DPLLTCPL goto zf0_end
+        if DPLLTRPL goto zf0_end
+zf1_end: ZF1; end
+verw:   SETZ_16; call ld_rm
+        _ = ANDN.16(MDR, 3)
+        if LZ goto zf0_end
+        call desc_rd
+        if !T4 goto zf0_end
+        if T3 goto zf0_end
+        if !T1 goto zf0_end
+        goto ver_dpl
+zf0_end: ZF0; end
+
+// ---------------------------------------------------------------------------
+// LAR, LSL (protected mode only): ZF and the result if the descriptor is
+// visible at the CPL and RPL
+
+@op 0F02,0F03
+lar:    FETCH.8; LDMODRM; if !PE goto ud
+        if VM goto ud
+        SETZ_16; call ld_rm
+        _ = ANDN.16(MDR, 3)
+        if LZ goto zf0_end
+        call desc_rd; SETZ_OS
+        if T4 goto lar_seg
+        if OP0 goto lsl_sys
+// LAR's system types: 1 2 3 4 5 9 B C
+        if T3 goto lar_s8
+        if !T2 goto lar_s03
+        if T1 goto zf0_end
+        goto lar_dpl
+lar_s03: if T1 goto lar_dpl
+        if !T0B goto zf0_end
+        goto lar_dpl
+lar_s8: if T2 goto lar_sc
+        if !T0B goto zf0_end
+        goto lar_dpl
+lar_sc: if T1 goto zf0_end
+        if T0B goto zf0_end
+        goto lar_dpl
+// LSL's system types: 1 2 3 9 B
+lsl_sys: if T2 goto zf0_end
+        if T3 goto lsl_s8
+        if T0B goto lar_dpl
+        if !T1 goto zf0_end
+        goto lar_dpl
+lsl_s8: if !T0B goto zf0_end
+        goto lar_dpl
+lar_seg: if !T3 goto lar_dpl
+        if T2 goto lar_ok
+lar_dpl: if DPLLTCPL goto zf0_end
+        if DPLLTRPL goto zf0_end
+lar_ok: if OP0 goto lsl_ok
+        R = RF[TMP11]
+        T = AND.32(R, -3841)
+        _ = PASS.32(8); CNT_Y
+lar_sh: T = ADD.32(T, T); CNT_DEC; if !CNT1 goto lar_sh
+        RF[REG].OS = PASS.OS(T); ZF1; end
+lsl_ok: call desc_lim
+        RF[REG].OS = PASS.OS(T); ZF1; end
+
+// ARPL (protected mode only): raise r/m16's RPL to the register's
+@op 63
+arpl:   FETCH.8; LDMODRM; SETZ_16; if !PE goto ud
+        if VM goto ud
+        call ld_rm
+        R = RF[REG].16
+        T = AND.32(R, 3)
+        RF[TMP0] = PASS.32(T)
+        T = AND.32(MDR, 3); R = RF[TMP0]
+        _ = SUB.32(T, R); if !AC goto zf0_end
+        T = ANDN.32(MDR, 3)
+        MDR = OR.16(T, R); ZF1; goto st_rm_e

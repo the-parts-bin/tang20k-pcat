@@ -1,0 +1,224 @@
+// cpu386 microcode: task switches (386 TSSs only: a 286 TSS gives #GP).
+//
+// TS_WHY: bit 0 nested (CALL, interrupt: back link, NT), bit 1 IRET, bit 2
+// an interrupt (an error code goes on the new task's stack). The new TSS's
+// descriptor in the desc_rd temporaries (TMP8-TMP12).
+// Segment register faults while loading the new task are reported as #GP
+// or #NP where a 386 reports #TS.
+
+// System descriptors for far JMP and CALL: a TSS or a task gate switches
+// task; anything else goes on to the call gate code
+sys_task: if T4 goto sys_no
+        if !T3 goto stk_g
+        if T2 goto sys_no
+        if !T0B goto sys_no
+        if DPLLTCPL goto gp_sel
+        if DPLLTRPL goto gp_sel
+        goto ts_go
+stk_g:  if !T2 goto sys_no
+        if T1 goto sys_no
+        if !T0B goto sys_no
+        if DPLLTCPL goto gp_sel
+        if DPLLTRPL goto gp_sel
+        if !T7 goto np_sel
+        R = RF[TMP9]
+        MDR = PASS.16(R); goto ts_gate
+sys_no: R = RF[TS_WHY]
+        _ = AND.32(R, ONE)
+        if LZ goto jf_gate
+        goto cf_gate
+
+// A task gate's TSS (MDR its selector, which must be in the GDT)
+ts_gate: _ = AND.32(MDR, 4)
+        RF[TMP8] = PASS.32(MDR); if !LZ goto gp_sel
+        call desc_rd
+ts_go:  if T4 goto gp_sel
+        if !T3 goto gp_sel
+        if T2 goto gp_sel
+        if !T0B goto gp_sel
+        R = RF[TS_WHY]
+        _ = AND.32(R, 2)
+        if !LZ goto ts_ib
+        if T1 goto gp_sel
+        goto ts_p
+ts_ib:  if !T1 goto ts_sel
+ts_p:   if !T7 goto np_sel
+        call desc_lim
+        RF[TMP10] = PASS.32(T)
+        T = SUB.32(T, 0x67)
+        _ = PASS.32(T); if AS goto ts_sel
+
+// The old task's state into its TSS
+        R = RF[BASE_TR]
+        ADDR = ADD.32(R, 0x20); R = RF[BASE_CS]
+        T = SUB.32(FP, R)
+        MDR = PASS.32(T); R = RF[TS_WHY]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(FLAGS)
+        _ = AND.32(R, 2)
+        if LZ goto ts_sv
+        MDR = ANDN.32(MDR, 0x4000)
+ts_sv:  WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        R = RF[EAX]
+        MDR = PASS.32(R); R = RF[ECX]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[EDX]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[EBX]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[ESP]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[EBP]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[ESI]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[EDI]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[SEL_ES]
+        WR.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[SEL_CS]
+        WR.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[SEL_SS]
+        WR.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[SEL_DS]
+        WR.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[SEL_FS]
+        WR.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R); R = RF[SEL_GS]
+        WR.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        MDR = PASS.32(R)
+        WR.16; SYSACC
+
+// JMP, IRET: the old task is no longer busy
+        R = RF[TS_WHY]
+        _ = AND.32(R, ONE)
+        R = RF[SEL_TR]; if !LZ goto ts_nb
+        T = ANDN.32(R, 7); R = RF[GDT_BASE]
+        ADDR = ADD.32(R, T)
+        ADDR = ADD.32(ADDR, 5)
+        RD.8; SYSACC
+        MDR = ANDN.32(MDR, 2)
+        WR.8; SYSACC
+// Not IRET: the new task becomes busy; nested: its back link
+ts_nb:  R = RF[TS_WHY]
+        _ = AND.32(R, 2)
+        R = RF[TMP12]; if !LZ goto ts_ld
+        ADDR = ADD.32(R, 5); R = RF[TMP11]
+        MDR = OR.32(R, 2)
+        WR.8; SYSACC; R = RF[TS_WHY]
+        _ = AND.32(R, ONE)
+        R = RF[TMP9]; if LZ goto ts_ld
+        ADDR = PASS.32(R); R = RF[SEL_TR]
+        MDR = PASS.32(R)
+        WR.16; SYSACC
+
+// TR, then the new task's state
+ts_ld:  R = RF[TMP8]
+        RF[SEL_TR] = PASS.16(R); R = RF[TMP9]
+        RF[BASE_TR] = PASS.32(R); R = RF[TMP10]
+        RF[LIM_TR] = PASS.32(R); R = RF[TMP11]
+        RF[ATTR_TR] = OR.32(R, 2); R = RF[TMP9]
+        ADDR = ADD.32(R, 0x1C)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[CR3] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[TMP1] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[TMP3] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[EAX] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[ECX] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[EDX] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[EBX] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[ESP] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[EBP] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[ESI] = PASS.32(MDR)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[EDI] = PASS.32(MDR)
+        RD.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[TMP17] = PASS.32(MDR)
+        RD.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[NCS] = PASS.32(MDR)
+        RD.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[TMP19] = PASS.32(MDR)
+        RD.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[TMP20] = PASS.32(MDR)
+        RD.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[TMP21] = PASS.32(MDR)
+        RD.16; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[TMP22] = PASS.32(MDR)
+        RD.16; SYSACC
+        RF[TMP23] = PASS.32(MDR)
+        if !PG goto ts_fl
+        call tlb_flush
+// EFLAGS (VM too: as at level 0), NT if nested; CR0.TS
+ts_fl:  _ = PASS.32(ZERO); SETCPL; R = RF[TS_WHY]
+        _ = AND.32(R, ONE)
+        R = RF[TMP3]; if LZ goto ts_f2
+        RF[TMP3] = OR.32(R, 0x4000)
+        R = RF[TMP3]
+ts_f2:  FLAGS = PASS.32(R); WF_IRET
+        CR0 = OR.32(CR0, 8)
+// The LDT
+        R = RF[TMP23]
+        MDR = PASS.32(R); call lldt_sel
+        if VM goto ts_v86
+// Protected mode: CPL = CS's RPL, then the segment registers
+        R = RF[NCS]
+        RF[TMP14] = AND.32(R, 3)
+        R = RF[TMP14]
+        _ = PASS.32(R); SETCPL; R = RF[TMP19]
+        MDR = PASS.32(R); SIDX_SS
+        call ldseg
+        R = RF[TMP17]; SIDX_ES
+        MDR = PASS.32(R); call ldseg
+        R = RF[TMP20]; SIDX_DS
+        MDR = PASS.32(R); call ldseg
+        R = RF[TMP21]; SIDX_FS
+        MDR = PASS.32(R); call ldseg
+        R = RF[TMP22]; SIDX_GS
+        MDR = PASS.32(R); call ldseg
+        R = RF[NCS]
+        _ = ANDN.16(R, 3)
+        MDR = PASS.32(R); if LZ goto gpfault
+        call ret_cs
+        call ldcs_go
+// An interrupt: its error code on the new stack
+ts_err: R = RF[TS_WHY]
+        _ = AND.32(R, 4)
+        R = RF[VEC]; if LZ end
+        _ = AND.32(R, 0x100)
+        R = RF[ERRC]; if LZ end
+        MDR = PASS.32(R); SETZ_32
+        goto pushz_e
+// A virtual 8086 mode task
+ts_v86: R = RF[TMP19]; SIDX_SS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP17]; SIDX_ES
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP20]; SIDX_DS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP21]; SIDX_FS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP22]; SIDX_GS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[NCS]; SIDX_CS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP1]
+        T = PASS.16(R); R = RF[BASE_CS]
+        FP = ADD.32(R, T)
+        _ = PASS.32(3); SETCPL
+        goto ts_err
+
+// IRET with NT: back to the task in the back link
+iret_task: R = RF[BASE_TR]
+        ADDR = PASS.32(R)
+        RD.16; SYSACC
+        RF[TS_WHY] = PASS.32(2)
+        goto ts_gate

@@ -1,0 +1,24 @@
+KF8259: INT goes down when its request is masked or withdrawn
+
+INT was set by a request and only cleared by the end of an acknowledge (or a
+poll), so one masked before its acknowledge left INT up, and the CPU took a
+spurious interrupt (vector 7 of the chip) with everything masked. The IBM AT's
+POST unmasks and masks both 8259s with interrupts off, then fails on any
+interrupt: 101-System Board Error, when the timer's output is high then.
+Outside an acknowledge INT now follows the request.
+
+sim: make pic-mask (fails before, passes after).
+
+diff -ruN a/rtl/KFPC-XT/HDL/KF8259/HDL/KF8259_Control_Logic.sv b/rtl/KFPC-XT/HDL/KF8259/HDL/KF8259_Control_Logic.sv
+--- a/rtl/KFPC-XT/HDL/KF8259/HDL/KF8259_Control_Logic.sv	2026-11-25 22:15:12.236394320 +0100
++++ b/rtl/KFPC-XT/HDL/KF8259/HDL/KF8259_Control_Logic.sv	2026-11-25 22:15:12.237391969 +0100
+@@ -541,6 +541,9 @@
+             interrupt_to_cpu <= 1'b0;
+         else if (end_of_poll_command == 1'b1)
+             interrupt_to_cpu <= 1'b0;
++        // The request masked or gone before its acknowledge
++        else if ((control_state == CTL_READY) && (next_control_state == CTL_READY))
++            interrupt_to_cpu <= 1'b0;
+         else
+             interrupt_to_cpu <= interrupt_to_cpu;
+     end

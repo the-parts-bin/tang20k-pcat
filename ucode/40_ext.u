@@ -1,0 +1,202 @@
+// cpu386 microcode: the 386's two-byte opcodes.
+
+// ---------------------------------------------------------------------------
+// SETcc r/m8
+
+@op 0F90-0F9F
+setcc:  FETCH.8; LDMODRM; SETZ_8; if MOD3 goto setcc_r
+        R = RF[RM].32; callsw EA ea_tbl
+        MDR = PASS.8(ZERO); if !CC goto wrmem_e
+        MDR = PASS.8(ONE); goto wrmem_e
+setcc_r: RF[RM].8 = PASS.8(ZERO); if !CC end
+        RF[RM].8 = PASS.8(ONE); end
+
+// ---------------------------------------------------------------------------
+// MOVZX, MOVSX
+
+@op 0FB6
+movzx8: FETCH.8; LDMODRM; SETZ_8; R = RF[RM].8; callea ea_tbl
+        MDR = PASS.8(R); goto movzx_w
+        CHKR; RD.Z; RF[REG].OS = PASS.OS(MDR); end
+movzx_w: RF[REG].OS = PASS.OS(MDR); end
+@op 0FB7
+movzx16: FETCH.8; LDMODRM; SETZ_16; R = RF[RM].16; callea ea_tbl
+        MDR = PASS.16(R); goto movzx_w
+        CHKR; RD.Z; RF[REG].OS = PASS.OS(MDR); end
+@op 0FBE
+movsx8: FETCH.8; LDMODRM; SETZ_8; R = RF[RM].8; callea ea_tbl
+        MDR = PASS.8(R); goto movsx_b
+        CHKR; RD.Z; RF[REG].OS = SXB.OS(MDR); end
+movsx_b: RF[REG].OS = SXB.OS(MDR); end
+@op 0FBF
+movsx16: FETCH.8; LDMODRM; SETZ_16; R = RF[RM].16; callea ea_tbl
+        MDR = PASS.16(R); goto movsx_w
+        CHKR; RD.Z; RF[REG].OS = SXW.OS(MDR); end
+movsx_w: RF[REG].OS = SXW.OS(MDR); end
+
+// ---------------------------------------------------------------------------
+// IMUL reg, r/m [, immediate]
+
+@op 0FAF
+imul2:  FETCH.8; LDMODRM; R = RF[RM].Z; call ld_rm2
+        R = RF[REG].Z
+imul2_go: call imul_core
+        RF[REG].Z = PASS.Z(MDR); goto imul_of
+@op 69
+imul3:  FETCH.8; LDMODRM; SETZ_OS; R = RF[RM].OS; call ld_rm2
+        RF[TMP2] = PASS.Z(MDR)
+        FETCH.Z; R = RF[TMP2]; goto imul2_go
+@op 6B
+imul3s: FETCH.8; LDMODRM; SETZ_OS; R = RF[RM].OS; call ld_rm2
+        RF[TMP2] = PASS.32(MDR); FETCHS
+        R = RF[TMP2]; goto imul2_go
+
+// ---------------------------------------------------------------------------
+// SHLD, SHRD: T the destination, MDR the source, shifted together
+
+@op 0FA4
+// (a register: the count, the two steps and the write-back; a count of 0
+// changes nothing, the shifter's business)
+shld_i: FETCH.8; LDMODRM; SETZ_OS; R = RF[RM].OS; if !MOD3NL goto shld_im
+        FETCH.8; _ = PASSA.8(MDR); CNT_Y5
+        T = BSHLD.Z(R); R = RF[REG].Z; F
+        RF[RM].Z = BSHLD.Z(R, T); F; end
+shld_im: call ld_rm2
+        T = PASS.Z(MDR); FETCH.8
+        _ = AND.Z(MDR, 31); CNT_Y; R = RF[REG].Z
+        MDR = PASS.Z(R); goto shld_go
+@op 0FA5
+shld_c: FETCH.8; LDMODRM; R = RF[RM].Z; call ld_rm2
+        T = PASS.Z(MDR); R = RF[ECX]
+        _ = AND.Z(R, 31); CNT_Y; R = RF[REG].Z
+        MDR = PASS.Z(R)
+shld_go: if CNTZ end
+        T = BSHLD.Z(T); F
+        MDR = BSHLD.Z(MDR, T); F; goto st_rm_e
+@op 0FAC
+// (a register: the count, the two steps and the write-back; a count of 0
+// changes nothing, the shifter's business)
+shrd_i: FETCH.8; LDMODRM; SETZ_OS; R = RF[RM].OS; if !MOD3NL goto shrd_im
+        FETCH.8; _ = PASSA.8(MDR); CNT_Y5
+        T = BSHRD.Z(R); R = RF[REG].Z; F
+        RF[RM].Z = BSHRD.Z(R, T); F; end
+shrd_im: call ld_rm2
+        T = PASS.Z(MDR); FETCH.8
+        _ = AND.Z(MDR, 31); CNT_Y; R = RF[REG].Z
+        MDR = PASS.Z(R); goto shrd_go
+@op 0FAD
+shrd_c: FETCH.8; LDMODRM; R = RF[RM].Z; call ld_rm2
+        T = PASS.Z(MDR); R = RF[ECX]
+        _ = AND.Z(R, 31); CNT_Y; R = RF[REG].Z
+        MDR = PASS.Z(R)
+shrd_go: if CNTZ end
+        T = BSHRD.Z(T); F
+        MDR = BSHRD.Z(MDR, T); F; goto st_rm_e
+
+// ---------------------------------------------------------------------------
+// BT, BTS, BTR, BTC: MDR the operand, T the mask of the bit
+
+@op 0FA3
+bt_r:   call bt_pre_r
+        _ = AND.Z(MDR, T); CF_NZ; end
+@op 0FAB lock
+bts_r:  call bt_pre_r
+bts_go: _ = AND.Z(MDR, T); CF_NZ
+        MDR = OR.Z(MDR, T); goto st_rm_e
+@op 0FB3 lock
+btr_r:  call bt_pre_r
+btr_go: _ = AND.Z(MDR, T); CF_NZ
+        MDR = ANDN.Z(MDR, T); goto st_rm_e
+@op 0FBB lock
+btc_r:  call bt_pre_r
+btc_go: _ = AND.Z(MDR, T); CF_NZ
+        MDR = XOR.Z(MDR, T); goto st_rm_e
+
+@op 0FBA lock
+bt_i:   FETCH.8; LDMODRM; SETZ_OS; switch REG bt_it
+.align 8
+bt_it:  goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto bt_ri
+        goto bts_ri
+        goto btr_ri
+        goto btc_ri
+bt_ri:  if LOCK goto ud
+        call bt_pre_i
+        _ = AND.Z(MDR, T); CF_NZ; end
+bts_ri: call bt_pre_i
+        goto bts_go
+btr_ri: call bt_pre_i
+        goto btr_go
+btc_ri: call bt_pre_i
+        goto btc_go
+
+// The bit offset in a register: for memory, the address moves by its whole
+// operands (signed)
+bt_pre_r: FETCH.8; LDMODRM; if MOD3 goto btp_rr
+        R = RF[RM].32; callsw EA ea_tbl
+        RF[TMP0] = PASS.32(T)
+        R = RF[REG].Z
+        RF[TMP1] = PASS.32(R); if OS32 goto btp_32
+        T = SXW.32(R)
+        T = SAR.32(T)
+        T = SAR.32(T)
+        T = SAR.32(T)
+        T = AND.32(T, -2)
+        goto btp_a
+btp_32: T = SAR.32(R)
+        T = SAR.32(T)
+        T = SAR.32(T)
+        T = AND.32(T, -4)
+btp_a:  R = RF[TMP0]
+        T = ADD.AS(R, T); call rdmem
+        R = RF[TMP1]; goto btp_mask
+btp_rr: R = RF[RM].Z; if LOCK goto ud
+        MDR = PASS.Z(R); R = RF[REG].Z
+// R the bit offset: T = 1 << (offset modulo the width)
+btp_mask: T = PASS.32(R); if OS32 goto btp_m32
+        _ = AND.8(T, 15); CNT_Y
+        goto btp_mk
+btp_m32: _ = AND.8(T, 31); CNT_Y
+btp_mk: T = PASS.32(ONE); if CNTZ ret
+btp_lp: T = SHL.32(T); CNT_DEC; if !CNT1 goto btp_lp
+        ret
+// The bit offset an immediate byte
+bt_pre_i: if MOD3 goto btpi_r
+        R = RF[RM].32; callsw EA ea_tbl
+        FETCH.8
+        RF[TMP1] = PASS.32(MDR); call rdmem
+        R = RF[TMP1]; goto btp_mask
+btpi_r: if LOCK goto ud
+        FETCH.8; R = RF[RM].Z
+        RF[TMP1] = PASS.32(MDR)
+        MDR = PASS.Z(R); R = RF[TMP1]; goto btp_mask
+
+// ---------------------------------------------------------------------------
+// BSF, BSR: ZF and an unchanged destination for a zero source
+
+@op 0FBC
+bsf:    FETCH.8; LDMODRM; SETZ_OS; R = RF[RM].OS; call ld_rm2
+        T = PASS.Z(MDR); F; if AZ end
+        MDR = PASS.32(ZERO)
+bsf_lp: T = SHR.Z(T); if AC goto bsf_d
+        MDR = ADD.32(MDR, ONE); goto bsf_lp
+bsf_d:  RF[REG].Z = PASS.Z(MDR); end
+@op 0FBD
+bsr:    FETCH.8; LDMODRM; R = RF[RM].Z; call ld_rm2
+        T = PASS.Z(MDR); F; if AZ end
+        MDR = PASS.32(31)
+        if OS32 goto bsr_lp
+        MDR = PASS.32(15)
+bsr_lp: T = SHL.Z(T); if AC goto bsf_d
+        MDR = SUB.32(MDR, ONE); goto bsr_lp
+
+// ---------------------------------------------------------------------------
+// System
+
+@op 0F06
+clts:   if !PE goto clts1
+        if !CPL0 goto gpfault
+clts1:  CLTS; end

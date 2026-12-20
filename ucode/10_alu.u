@@ -1,0 +1,418 @@
+// cpu386 microcode: arithmetic and logic.
+
+// ---------------------------------------------------------------------------
+// ADD OR ADC SBB AND SUB XOR CMP: the operation is the opcode's bits 5-3
+
+// r/m, reg
+@op 00,01,08,09,10,11,18,19,20,21,28,29,30,31 lock
+// (a register: T the reg operand, read with RM)
+alu_er: FETCH.8; LDMODRM; R = RF[RM].Z; calleat ea_tbl
+        RF[RM].Z = OPALU.Z(R, T); F; end
+        CHKR; RD.Z; R = RF[REG].Z
+        MDR = OPALU.Z(MDR, R); F; WR.Z; CHKWA; end
+@op 38,39
+cmp_er: FETCH.8; LDMODRM; R = RF[RM].Z; calleat ea_tbl
+        _ = OPALU.Z(R, T); F; end
+        CHKR; RD.Z; R = RF[REG].Z
+        _ = OPALU.Z(MDR, R); F; end
+
+// reg, r/m
+@op 02,03,0A,0B,12,13,1A,1B,22,23,2A,2B,32,33
+alu_ge: FETCH.8; LDMODRM; R = RF[RM].Z; calleat ea_tbl
+        RF[REG].Z = OPALU.Z(T, R); F; end
+        CHKR; RD.Z; R = RF[REG].Z
+        RF[REG].Z = OPALU.Z(R, MDR); F; end
+@op 3A,3B
+cmp_ge: FETCH.8; LDMODRM; R = RF[RM].Z; calleat ea_tbl
+        _ = OPALU.Z(T, R); F; end
+        CHKR; RD.Z; R = RF[REG].Z
+        _ = OPALU.Z(R, MDR); F; end
+
+// AL/eAX, immediate
+@op 04,05,0C,0D,14,15,1C,1D,24,25,2C,2D,34,35
+alu_ai: FETCH.Z; R = RF[EAX]
+        RF[EAX].Z = OPALU.Z(R, MDR); F; end
+@op 3C,3D
+cmp_ai: FETCH.Z; R = RF[EAX]
+        _ = OPALU.Z(R, MDR); F; end
+
+// Group 1: r/m, immediate (83: a sign-extended byte); the operation is
+// ModRM's reg field
+@op 80,81,82 lock
+// (memory: the immediate into TMP0 as it is fetched)
+grp1:   FETCH.8; LDMODRM; R = RF[RM].Z; callea ea_tbl
+        FETCH.Z; goto grp1_r2
+        FETCH.Z; RF[TMP0] = PASSA.Z(MDR); if LKBAD1 goto ud
+grp1_m: CHKR; RD.Z; R = RF[TMP0]; if REGCMP goto grp1_c
+        MDR = OPGRP.Z(MDR, R); F; WR.Z; CHKWA; end
+grp1_c: _ = OPGRP.Z(MDR, R); F; end
+// A register (CMP writes no register)
+grp1_r2: RF[RM].Z = OPGRP.Z(R, MDR); F; end
+@op 83 lock
+grp1s:  FETCH.8; LDMODRM; R = RF[RM].Z; callea ea_tbl
+        FETCHS; goto grp1_r2
+        FETCHS; RF[TMP0] = PASSA.Z(MDR); if LKBAD1 goto ud
+        goto grp1_m
+
+// TEST
+@op 84,85
+test_er: FETCH.8; LDMODRM; R = RF[RM].Z; calleat ea_tbl
+        _ = AND.Z(R, T); F; end
+        CHKR; RD.Z; R = RF[REG].Z
+        _ = AND.Z(MDR, R); F; end
+@op A8,A9
+test_ai: FETCH.Z; R = RF[EAX]
+        _ = AND.Z(R, MDR); F; end
+
+// ---------------------------------------------------------------------------
+// INC, DEC
+
+@op 40-47
+inc_r:  R = RF[OPR].OS
+        RF[OPR].OS = ADD.OS(R, ONE); FNC; end
+@op 48-4F
+dec_r:  R = RF[OPR].OS
+        RF[OPR].OS = SUB.OS(R, ONE); FNC; end
+
+// FE: INC/DEC r/m8
+// FE, FF: INC, DEC, CALL, CALL far, JMP, JMP far, PUSH: the operand's
+// callea (LOCK on a register: #UD), then by the operation: a register's
+// value, or the memory operand read as the switch goes (CALL, JMP, PUSH
+// look at LOCK after it; the far forms read their offset this way)
+@op FE lock
+grp4:   FETCH.8; LDMODRM; R = RF[RM].Z; callea ea_tbl
+        switch REG grp4_r
+        CHKR; RD.Z; switch REG grp4_m
+.align 8
+grp4_r: T = PASS.Z(R); goto inc_rmr
+        T = PASS.Z(R); goto dec_rmr
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+.align 8
+grp4_m: MDR = ADD.Z(MDR, ONE); FNC; WR.Z; CHKWA; end
+        MDR = SUB.Z(MDR, ONE); FNC; WR.Z; CHKWA; end
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+        goto ud
+inc_rmr: RF[RM].Z = ADD.Z(T, ONE); FNC; end
+dec_rmr: RF[RM].Z = SUB.Z(T, ONE); FNC; end
+
+@op FF lock
+grp5:   FETCH.8; LDMODRM; R = RF[RM].Z; callea ea_tbl
+        switch REG grp5_r
+        CHKR; RD.Z; switch REG grp5_m
+.align 8
+grp5_r: T = PASS.Z(R); goto inc_rmr
+        T = PASS.Z(R); goto dec_rmr
+        MDR = PASS.Z(R); goto call_rr
+        goto ud
+        MDR = PASS.Z(R); goto jmp_rr
+        goto ud
+        MDR = PASS.Z(R); goto push_m
+        goto ud
+.align 8
+grp5_m: MDR = ADD.Z(MDR, ONE); FNC; WR.Z; CHKWA; end
+        MDR = SUB.Z(MDR, ONE); FNC; WR.Z; CHKWA; end
+        goto call_rr
+        RF[TMP1] = PASS.32(MDR); goto callf_m2
+        goto jmp_rr
+        RF[TMP1] = PASS.32(MDR); goto jmpf_m2
+        goto push_m
+        goto ud
+// PUSH r/m (MDR the value)
+push_m: R = RF[ESP]; SEGSS_F; if LOCK goto ud
+        T = SUB.SS(R, SZW)
+        CHKW; WR.Z; RF[ESP] = PASS.SS(T); end
+
+// ---------------------------------------------------------------------------
+// Group 3: TEST, NOT, NEG, MUL, IMUL, DIV, IDIV
+
+@op F6,F7 lock
+grp3:   FETCH.8; LDMODRM; switch REG grp3_t
+.align 8
+grp3_t: goto test_rmi
+        goto test_rmi
+        goto not_rm
+        goto neg_rm
+        goto mul_rm
+        goto imul_rm
+        goto div_rm
+        goto idiv_rm
+
+test_rmi: if LOCK goto ud
+        if MOD3 goto test_rmi_r
+        R = RF[RM].32; callsw EA ea_tbl
+        FETCH.Z
+        RF[TMP0] = PASS.32(MDR); call rdmem
+        R = RF[TMP0]
+        _ = AND.Z(MDR, R); F; end
+test_rmi_r: FETCH.Z; R = RF[RM].Z
+        _ = AND.Z(R, MDR); F; end
+
+not_rm: call ld_rm
+        MDR = XOR.Z(MDR, -1)
+        goto st_rm_e
+neg_rm: call ld_rm
+        MDR = SUB.Z(ZERO, MDR); F; goto st_rm_e
+
+// MUL: shift and add, a bit a clock. T:MDR = the product (T high).
+mul_rm: if LOCK goto ud
+        call ld_rm
+        R = RF[EAX]
+        _ = ADD.Z(R, MDR); MULU
+        nop
+        MDR = PLO.Z()
+        T = PHI.Z(); call mul_wr
+        _ = PASS.Z(T); COF_NZ; end
+// AL/AX/EAX = MDR, AH/DX/EDX = T
+mul_wr: switch WSZ mul_wt
+.align 4
+mul_wt: RF[EAX].8 = PASS.8(MDR); goto mul_w8
+        RF[EAX].16 = PASS.16(MDR); goto mul_w16
+        RF[EAX].32 = PASS.32(MDR); goto mul_w32
+        goto ud
+mul_w8: RF[AH] = PASS.8(T); ret
+mul_w16: RF[EDX].16 = PASS.16(T); ret
+mul_w32: RF[EDX].32 = PASS.32(T); ret
+
+// IMUL: the unsigned product, then hi -= (a < 0 ? b : 0) + (b < 0 ? a : 0)
+imul_rm: if LOCK goto ud
+        call ld_rm
+        R = RF[EAX]
+        call imul_core
+        call mul_wr
+        goto imul_of
+// The signed product of R and MDR in T:MDR (the DSP block)
+imul_core: _ = ADD.Z(R, MDR); MULS
+        nop
+        MDR = PLO.Z()
+        T = PHI.Z(); ret
+// CF = OF = the high half is not the sign of the low half
+imul_of: _ = SHL.Z(MDR); FC
+        _ = ADC.Z(T, 0); COF_NZ; end
+
+// DIV: T:MDR / R, restoring, a bit a clock: T = remainder, MDR = quotient
+div_rm: if LOCK goto ud
+        call ld_rm
+        RF[TMP0] = PASS.32(MDR); R = RF[EAX]
+        MDR = PASS.32(R); if W8 goto div8
+        R = RF[EDX]; goto div_go
+div8:   R = RF[AH].8
+div_go: T = PASS.Z(R); R = RF[TMP0]
+        _ = SUB.Z(T, R); CNT_W; if !AC goto divfault
+        call div_lp
+        call mul_wr
+        end
+div_lp: T = DIVSTEP.Z(T, R); CNT_DEC; if !CNT1 goto div_lp
+        ret
+
+// IDIV: divide the magnitudes, then the signs: the quotient negative if
+// the operands' signs differ, the remainder with the dividend's sign
+idiv_rm: if LOCK goto ud
+        call ld_rm
+        RF[TMP0] = PASS.32(MDR); R = RF[EAX]
+        MDR = PASS.32(R); if W8 goto idiv8
+        R = RF[EDX]; goto idiv_go
+idiv8:  R = RF[AH].8
+idiv_go: T = PASS.Z(R); R = RF[TMP0]
+        RF[TMP1] = XOR.Z(R, T)
+        RF[TMP2] = PASS.Z(T); if !AS goto idv_p
+        MDR = SUB.Z(ZERO, MDR); FC
+        T = SBB.Z(ZERO, T)
+// TMP1: the quotient's sign, TMP2: the dividend's, TMP3: |divisor|,
+// TMP4:TMP5: |dividend|
+idv_p:  RF[TMP4] = PASS.32(T)
+        RF[TMP5] = PASS.32(MDR)
+        RF[TMP3] = PASS.Z(R); if !AS goto idv_q0
+        RF[TMP3] = SUB.Z(ZERO, R)
+idv_q0: R = RF[TMP3]
+        _ = SUB.Z(T, R); CNT_W; if !AC goto idv_ovf
+        call div_lp
+        R = RF[TMP1]
+        _ = PASS.Z(R); if !AS goto idv_qp
+        _ = PASS.Z(MDR); if AZ goto idv_r
+        _ = SUB.Z(MDR, ONE); if AS goto idv_ovf
+        MDR = SUB.Z(ZERO, MDR); goto idv_r
+idv_qp: _ = PASS.Z(MDR); if AS goto divfault
+idv_r:  R = RF[TMP2]
+        _ = PASS.Z(R); if !AS goto idv_w
+        T = SUB.Z(ZERO, T)
+idv_w:  call mul_wr
+        end
+// A negative quotient that does not fit: a 386 then divides again with the
+// second bit of the dividend's magnitude clear, and a quotient of exactly
+// -2^(w-1) is its result (no #DE)
+idv_ovf: R = RF[TMP1]
+        _ = PASS.Z(R); R = RF[TMP4]; if !AS goto divfault
+        STC
+        T = RCR.Z(ZERO)
+        T = SHR.Z(T)
+        _ = AND.Z(R, T); if AZ goto divfault
+        T = XOR.Z(R, T); R = RF[TMP5]
+        MDR = PASS.32(R); R = RF[TMP3]
+        _ = SUB.Z(T, R); CNT_W; if !AC goto divfault
+        call div_lp
+        _ = SHL.Z(MDR); if !AZ goto divfault
+        goto idv_r
+
+// ---------------------------------------------------------------------------
+// Shifts and rotates (the operation is ModRM's reg field): by one, by CL,
+// by an immediate byte; the count masked to 5 bits, a bit a clock
+
+@op D0,D1
+// (a register: the shift and its write-back at once)
+shf_1:  FETCH.8; LDMODRM; R = RF[RM].Z; if !MOD3NL goto shf_1m
+        RF[RM].Z = OPSH.Z(R); F; end
+shf_1m: call ld_rm2
+        MDR = OPSH.Z(MDR); F; goto shf_st
+@op D2,D3
+shf_cl: FETCH.8; LDMODRM; R = RF[RM].Z; if !MOD3NL goto shf_clm
+        T = PASS.Z(R); R = RF[ECX]
+        _ = PASS.8(R); CNT_Y5; if REGRC goto shf_rct
+        RF[RM].Z = BSH.Z(T); F; end
+shf_rct: MDR = PASS.Z(T); goto shf_go
+shf_clm: call ld_rm2
+        R = RF[ECX]
+        _ = AND.8(R, 31); CNT_Y
+shf_go: if CNTZ goto shf_0
+// One clock in the barrel shifter (a count of 0 or the byte quirk are its
+// business), but RCL and RCR a bit a clock
+shf_b:  if REGRC goto shf_lp
+        MDR = BSH.Z(MDR); F; goto st_rm_e
+shf_lp: MDR = OPSH.Z(MDR); F; CNT_DEC; if !CNT1 goto shf_lp
+shf_st: goto st_rm_e
+shf_0:  end
+// RCL, RCR of a register (R): the loop
+shf_rc: MDR = PASS.Z(R); goto shf_go
+@op C0,C1
+// (a register: the count as it is fetched)
+shf_i:  FETCH.8; LDMODRM; R = RF[RM].Z; if !MOD3NL goto shf_im
+        FETCH.8; _ = PASSA.8(MDR); CNT_Y5; if REGRC goto shf_rc
+        RF[RM].Z = BSH.Z(R); F; end
+shf_im: callea ea_tbl
+        goto ud
+        FETCH.8; _ = AND.8(MDR, 31); CNT_Y
+        call rdmem
+        goto shf_go
+
+// ---------------------------------------------------------------------------
+// BCD adjustments
+
+@op 27
+daa:    R = RF[EAX]
+        T, MDR = PASS.8(R)
+        if TNIB9 goto daa1
+        if FAF goto daa1
+        CLRAF; goto daa2
+daa1:   MDR = ADD.8(MDR, 6); SETAF
+daa2:   if T99 goto daa3
+        if FCF goto daa3
+        CLC; goto daa4
+daa3:   MDR = ADD.8(MDR, 0x60); STC
+daa4:   RF[EAX].8 = PASS.8(MDR); F; end
+
+@op 2F
+das:    R = RF[EAX]
+        T, MDR = PASS.8(R)
+        if T99 goto das_h
+        if FCF goto das_h
+        if TNIB9 goto das1
+        if FAF goto das1
+        CLRAF; goto daa4
+das1:   MDR = SUB.8(MDR, 6); FC; SETAF
+        goto daa4
+das_h:  if TNIB9 goto das2
+        if FAF goto das2
+        CLRAF; goto das3
+das2:   MDR = SUB.8(MDR, 6); SETAF
+das3:   MDR = SUB.8(MDR, 0x60); STC
+        goto daa4
+
+@op 37
+aaa:    R = RF[EAX]
+        T = PASS.8(R)
+        if TNIB9 goto aaa1
+        if FAF goto aaa1
+        CLRAFCF; goto aaa2
+aaa1:   RF[EAX].16 = ADD.16(R, 0x106); SETAFCF
+aaa_r:  R = RF[EAX]
+aaa2:   RF[EAX].8 = AND.8(R, 15); end
+
+@op 3F
+aas:    R = RF[EAX]
+        T = PASS.8(R)
+        if TNIB9 goto aas1
+        if FAF goto aas1
+        CLRAFCF; goto aaa2
+aas1:   RF[EAX].16 = SUB.16(R, 0x106); SETAFCF
+        goto aaa_r
+
+// AAM: AH = AL / imm, AL = AL % imm
+@op D4
+aam:    FETCH.8; SETZ_8
+        RF[TMP0] = PASS.8(MDR); R = RF[EAX]
+        MDR = PASS.8(R); R = RF[TMP0]
+        T = PASS.8(ZERO); CNT_W
+        _ = PASS.8(R); if AZ goto divfault
+        call div_lp
+        RF[AH] = PASS.8(MDR)
+        RF[EAX].8 = PASS.8(T); F; end
+
+// AAD: AL = AL + AH * imm, AH = 0
+@op D5
+aad:    FETCH.8; SETZ_8; R = RF[AH].8
+        _ = ADD.8(R, MDR); MULU
+        nop
+        MDR = PLO.8(); R = RF[EAX]
+        RF[EAX].8 = ADD.8(R, MDR); F
+        RF[AH] = PASS.8(ZERO); end
+
+// SALC: AL = CF ? FF : 00
+@op D6
+salc:   RF[EAX].8 = SBB.8(ZERO, 0); end
+
+// ---------------------------------------------------------------------------
+// Flags
+
+@op F5
+cmc:    CMC; end
+@op F8
+clc:    CLC; end
+@op F9
+stc:    STC; end
+@op FC
+cld:    CLD; end
+@op FD
+std:    STD; end
+@op FA
+cli:    if !PE goto cli1
+        if !IOPLOK goto gpfault
+cli1:   CLI; end
+@op FB
+sti:    if !PE goto sti1
+        if !IOPLOK goto gpfault
+sti1:   STI
+        IRQINH; end
+@op 9E
+sahf:   R = RF[AH].8
+        FLAGS = PASS.8(R); WF_SAHF; end
+@op 9F
+lahf:   RF[AH] = PASS.8(FLAGS); end
+
+// CBW/CWDE, CWD/CDQ
+@op 98
+cbw:    R = RF[EAX]; if OS32 goto cwde
+        RF[EAX].16 = SXB.16(R); end
+cwde:   RF[EAX].32 = SXW.32(R); end
+@op 99
+cwd:    R = RF[EAX]
+        _ = PASS.OS(R); if AS goto cwd_n
+        RF[EDX].OS = PASS.OS(ZERO); end
+cwd_n:  RF[EDX].OS = PASS.OS(-1); end

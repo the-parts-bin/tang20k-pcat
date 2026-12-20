@@ -1,0 +1,163 @@
+diff --git a/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253.sv b/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253.sv
+index 11332d0..ff08794 100644
+--- a/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253.sv
++++ b/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253.sv
+@@ -5,7 +5,11 @@
+ // Written by Kitune-san
+ //
+ 
+-module KF8253 (
++module KF8253 #(
++    // 1: the 8254's read-back command (control word 11xxxxxx); 0: an 8253,
++    // which ignores it
++    parameter   READ_BACK = 0
++) (
+     // Bus
+     input   logic           clock,
+     input   logic           reset,
+@@ -39,6 +43,8 @@ module KF8253 (
+     logic           write_control_0;
+     logic           write_control_1;
+     logic           write_control_2;
++    logic           write_read_back;
++    logic           read_back;
+     logic           write_counter_0;
+     logic           write_counter_1;
+     logic           write_counter_2;
+@@ -64,6 +70,7 @@ module KF8253 (
+         .write_control_0        (write_control_0),
+         .write_control_1        (write_control_1),
+         .write_control_2        (write_control_2),
++        .write_read_back        (write_read_back),
+         .write_counter_0        (write_counter_0),
+         .write_counter_1        (write_counter_1),
+         .write_counter_2        (write_counter_2),
+@@ -73,6 +80,10 @@ module KF8253 (
+     );
+ 
+ 
++    // Read-back: bits 3-1 the counters, bit 5 low latches their counts, bit
++    // 4 low their status
++    assign read_back = (READ_BACK != 0) & write_read_back;
++
+     //
+     // Counter #0
+     //
+@@ -83,6 +94,8 @@ module KF8253 (
+ 
+         .internal_data_bus      (internal_data_bus),
+         .write_control          (write_control_0),
++        .read_back_count        (read_back & internal_data_bus[1] & ~internal_data_bus[5]),
++        .read_back_status       (read_back & internal_data_bus[1] & ~internal_data_bus[4]),
+         .write_counter          (write_counter_0),
+         .read_counter           (read_counter_0),
+ 
+@@ -105,6 +118,8 @@ module KF8253 (
+ 
+         .internal_data_bus      (internal_data_bus),
+         .write_control          (write_control_1),
++        .read_back_count        (read_back & internal_data_bus[2] & ~internal_data_bus[5]),
++        .read_back_status       (read_back & internal_data_bus[2] & ~internal_data_bus[4]),
+         .write_counter          (write_counter_1),
+         .read_counter           (read_counter_1),
+ 
+@@ -127,6 +142,8 @@ module KF8253 (
+ 
+         .internal_data_bus      (internal_data_bus),
+         .write_control          (write_control_2),
++        .read_back_count        (read_back & internal_data_bus[3] & ~internal_data_bus[5]),
++        .read_back_status       (read_back & internal_data_bus[3] & ~internal_data_bus[4]),
+         .write_counter          (write_counter_2),
+         .read_counter           (read_counter_2),
+ 
+diff --git a/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Control_Logic.sv b/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Control_Logic.sv
+index bedf622..d7a9aaf 100644
+--- a/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Control_Logic.sv
++++ b/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Control_Logic.sv
+@@ -20,6 +20,7 @@ module KF8253_Control_Logic (
+     output  logic           write_control_0,
+     output  logic           write_control_1,
+     output  logic           write_control_2,
++    output  logic           write_read_back,
+     output  logic           write_counter_0,
+     output  logic           write_counter_1,
+     output  logic           write_counter_2,
+@@ -76,6 +77,7 @@ module KF8253_Control_Logic (
+     assign write_control_0 = (internal_data_bus[7:6] == `SELECT_COUNTER_0) & write_control;
+     assign write_control_1 = (internal_data_bus[7:6] == `SELECT_COUNTER_1) & write_control;
+     assign write_control_2 = (internal_data_bus[7:6] == `SELECT_COUNTER_2) & write_control;
++    assign write_read_back = (internal_data_bus[7:6] == 2'b11) & write_control;
+ 
+ 
+     //
+diff --git a/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Counter.sv b/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Counter.sv
+index 1ccaf40..86b34b0 100644
+--- a/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Counter.sv
++++ b/rtl/KFPC-XT/HDL/KF8253/HDL/KF8253_Counter.sv
+@@ -14,6 +14,8 @@ module KF8253_Counter (
+ 
+     input   logic   [7:0]   internal_data_bus,
+     input   logic           write_control,
++    input   logic           read_back_count,    // read-back: latch the count
++    input   logic           read_back_status,   // read-back: latch the status
+     input   logic           write_counter,
+     input   logic           read_counter,
+ 
+@@ -32,6 +34,8 @@ module KF8253_Counter (
+     logic           update_counter_config;
+     logic           update_select_read_write;
+     logic           count_latched_flag;
++    logic           status_latched_flag;
++    logic   [7:0]   status_latched;
+     logic   [2:0]   select_mode;
+     logic           select_bcd;
+ 
+@@ -100,9 +104,9 @@ module KF8253_Counter (
+     always_ff @(posedge clock, posedge reset) begin
+         if (reset)
+             count_latched_flag <= 1'b0;
+-        else if ((write_control) && (internal_data_bus[5:4] == `RL_COUNTER_LATCH))
++        else if (((write_control) && (internal_data_bus[5:4] == `RL_COUNTER_LATCH)) || (read_back_count))
+             count_latched_flag <= 1'b1;
+-        else if ((count_latched_flag == 1'b1) && (read_negedge)) begin
++        else if ((count_latched_flag == 1'b1) && (read_negedge) && (status_latched_flag == 1'b0)) begin
+             if (select_read_write != `RL_SELECT_LSB_MSB)
+                 count_latched_flag <= 1'b0;
+             else
+@@ -188,11 +192,26 @@ module KF8253_Counter (
+     end
+ 
+ 
++    // Read-back status: OUT, null count (a count written, not yet loaded),
++    // RW, mode, BCD; read before the count, without moving its byte order
++    always_ff @(posedge clock, posedge reset) begin
++        if (reset)
++            status_latched_flag <= 1'b0;
++        else if ((read_back_status) && (status_latched_flag == 1'b0)) begin
++            status_latched_flag <= 1'b1;
++            status_latched <= {counter_out, load_edge, select_read_write, select_mode, select_bcd};
++        end
++        else if (read_negedge)
++            status_latched_flag <= 1'b0;
++    end
++
+     //
+     // Read count value (latched)
+     //
+     always_comb begin
+-        if (read_count_step == 1'b0)
++        if (status_latched_flag == 1'b1)
++            read_counter_data <= status_latched;
++        else if (read_count_step == 1'b0)
+             read_counter_data <= count_latched[15:8];
+         else
+             read_counter_data <= count_latched[7:0];
+@@ -217,7 +236,7 @@ module KF8253_Counter (
+                 `RL_SELECT_LSB_MSB  : read_count_step <= 1'b1;
+                 default             : read_count_step <= read_count_step;
+             endcase
+-        else if ((read_negedge) && (select_read_write == `RL_SELECT_LSB_MSB))
++        else if ((read_negedge) && (select_read_write == `RL_SELECT_LSB_MSB) && (status_latched_flag == 1'b0))
+             read_count_step <= (read_count_step) ? 1'b0 : 1'b1;
+         else
+             read_count_step <= read_count_step;

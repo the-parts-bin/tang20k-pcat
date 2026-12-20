@@ -1,0 +1,203 @@
+// cpu386 microcode: jumps, calls, returns, loops, interrupts, far transfers.
+
+// ---------------------------------------------------------------------------
+// Relative jumps: MDR the displacement, R CS's base. The new EIP is checked
+// against CS's limit (#GP).
+
+@op EB
+jmp8:   FETCHS; R = RF[BASE_CS]; goto jrel
+@op E9
+jmp16:  FETCH.OS; R = RF[BASE_CS]
+// (32-bit: FP + the displacement, the limit checked by the target's fetch
+// (JLCHK); 16-bit: EIP wraps at 64K, checked here)
+jrel:   FP = ADD.32(FP, MDR); JLCHK; if OS32 end
+        T = SUB.16(FP, R)
+        FP = ADD.32(R, T); CHKJ; end
+
+@op 70-7F
+jcc8:   FETCHS; R = RF[BASE_CS]; if CC goto jrel
+        end
+@op 0F80-0F8F
+jcc16:  FETCH.OS; R = RF[BASE_CS]; if CC goto jrel
+        end
+
+@op E2
+loop:   FETCHS; R = RF[ECX]
+        RF[ECX] = SUB.AS(R, ONE); R = RF[BASE_CS]; if AZ end
+        goto jrel
+@op E1
+loopz:  FETCHS; R = RF[ECX]
+        RF[ECX] = SUB.AS(R, ONE); R = RF[BASE_CS]; if AZ end
+        if !FZF end
+        goto jrel
+@op E0
+loopnz: FETCHS; R = RF[ECX]
+        RF[ECX] = SUB.AS(R, ONE); R = RF[BASE_CS]; if AZ end
+        if FZF end
+        goto jrel
+@op E3
+jcxz:   FETCHS; R = RF[ECX]
+        _ = PASS.AS(R); R = RF[BASE_CS]; if !AZ end
+        goto jrel
+
+// ---------------------------------------------------------------------------
+// Near calls and returns, indirect jumps
+
+@op E8
+call_r: FETCH.OS; R = RF[BASE_CS]; SETZ_OS; if OS32 goto call_r32
+        T = SUB.32(FP, R); R = RF[LIM_CS]
+        T = ADD.OS(T, MDR)
+// (the target whole: a 16-bit write of TMP1 would keep its stale upper
+// half, and CALL rel16 went to EIP 00214A6Dh in DOS/4GW)
+        RF[TMP1] = PASS.32(T)
+        _ = SUB.32(R, T); R = RF[BASE_CS]; if AC goto gpfault
+call_p: T = SUB.32(FP, R)
+        MDR = PASS.OS(T); call pushz
+// Jump to the offset in TMP1 within CS
+jmp_tmp1: R = RF[TMP1]
+        T = PASS.32(R); R = RF[BASE_CS]
+        FP = ADD.32(R, T); end
+// (32-bit: FP the target at once, checked as a linear address (CHKFP) before
+// the push, a fault's FP back from EIP0)
+call_r32: T = SUB.32(FP, R); R = RF[ESP]; SEGSS_F
+        FP = ADD.32(FP, MDR)
+        MDR = PASS.32(T); CHKFP
+        T = SUB.SS(R, SZW)
+        CHKW; WR.Z; RF[ESP] = PASS.SS(T); end
+
+// FF /2: CALL r/m (MDR the target)
+call_rr: RF[TMP1] = PASS.32(MDR); R = RF[LIM_CS]; if LOCK goto ud
+        _ = SUB.32(R, MDR); R = RF[BASE_CS]; if AC goto gpfault
+        goto call_p
+// FF /4: JMP r/m (MDR the target)
+jmp_rr: R = RF[LIM_CS]; if LOCK goto ud
+        _ = SUB.32(R, MDR); R = RF[BASE_CS]; if AC goto gpfault
+        FP = ADD.32(R, MDR); end
+
+@op C3
+// (32-bit: the target checked as a linear address, CHKFP, before ESP is
+// written)
+ret_n:  R = RF[ESP]; SEGSS_F; if !OS32 goto ret_n16
+        T = PASS.SS(R); R = RF[BASE_CS]
+        CHKR; RD.Z; T = ADD.SS(T, SZW)
+        FP = ADD.32(R, MDR)
+        RF[ESP] = PASS.SS(T); CHKFP; end
+ret_n16: SETZ_OS; call popz
+ret_n2: RF[TMP1] = PASS.32(T); R = RF[LIM_CS]
+        _ = SUB.32(R, MDR); R = RF[BASE_CS]; if AC goto gpfault
+        FP = ADD.32(R, MDR); R = RF[TMP1]
+        RF[ESP] = PASS.SS(R); end
+@op C2
+ret_i:  FETCH.16; SETZ_OS
+        RF[TMP2] = PASS.32(MDR); call popz
+        R = RF[TMP2]
+        T = ADD.SS(T, R); goto ret_n2
+
+// ---------------------------------------------------------------------------
+// Far transfers (real mode): TMP1 the offset, MDR the selector
+
+@op EA
+jmpf:   FETCH.OS; SETZ_OS
+        RF[TMP1] = PASS.32(MDR)
+        FETCH.16
+jmpf_go: if PE goto jmpf_p
+jmpf_r: R = RF[TMP1]; SIDX_CS
+        T = PASS.32(R); R = RF[LIM_CS]
+        _ = SUB.32(R, T); if AC goto gpfault
+        call ldseg
+        goto jmp_tmp1
+
+// FF /5: JMP m16:16/32
+// (FF /5: the offset in TMP1 already)
+jmpf_m2: if LOCK goto ud
+        T = ADD.AS(T, SZO); SETZ_16; call rdmem
+        goto jmpf_go
+
+@op 9A
+callf:  FETCH.OS; SETZ_OS
+        RF[TMP1] = PASS.32(MDR)
+        FETCH.16
+callf_go: if PE goto callf_p
+callf_r: RF[TMP2] = PASS.32(MDR); call savesp
+        R = RF[TMP1]
+        T = PASS.32(R); R = RF[LIM_CS]
+        _ = SUB.32(R, T); if AC goto gpfault
+        R = RF[SEL_CS]
+        MDR = PASS.16(R); call pushz
+        R = RF[BASE_CS]
+        T = SUB.32(FP, R)
+        MDR = PASS.OS(T); call pushz
+        R = RF[TMP2]; SIDX_CS
+        MDR = PASS.32(R); call ldseg
+        goto jmp_tmp1
+
+// FF /3: CALL m16:16/32
+// (FF /3: the offset in TMP1 already)
+callf_m2: if LOCK goto ud
+        T = ADD.AS(T, SZO); SETZ_16; call rdmem
+        SETZ_OS; goto callf_go
+
+@op CB
+retf:   SETZ_OS; RF[TMP3] = PASS.32(ZERO); goto retf_go
+@op CA
+retf_i: FETCH.16; SETZ_OS
+        RF[TMP3] = PASS.32(MDR)
+retf_go: if !PE goto retf_r
+        if !VM goto retf_p
+retf_r: call popz
+        RF[TMP1] = PASS.32(MDR); call popt
+        R = RF[TMP3]
+        T = ADD.SS(T, R)
+        RF[TMP2] = PASS.32(T); R = RF[TMP1]
+        T = PASS.32(R); R = RF[LIM_CS]
+        _ = SUB.32(R, T); if AC goto gpfault
+        SIDX_CS; call ldseg
+        R = RF[TMP2]
+        RF[ESP] = PASS.SS(R); goto jmp_tmp1
+
+// LES, LDS; LSS, LFS, LGS
+@op C4,C5
+lxs:    FETCH.8; LDMODRM; SETZ_OS; if MOD3 goto ud
+        SIDX_LXS; R = RF[RM].32; callsw EA ea_tbl
+lxs_go: call rdmem
+        RF[TMP1] = PASS.32(MDR)
+        T = ADD.AS(T, SZO); SETZ_16; call rdmem
+        call ldseg
+        R = RF[TMP1]; SETZ_OS
+        RF[REG].Z = PASS.Z(R); end
+@op 0FB2,0FB4,0FB5
+lxs2:   FETCH.8; LDMODRM; SETZ_OS; if MOD3 goto ud
+        SIDX_OPLO; R = RF[RM].32; callsw EA ea_tbl
+        goto lxs_go
+
+// ---------------------------------------------------------------------------
+// Software interrupts and IRET
+
+// VEC bit 9: a software interrupt (the gate's DPL is checked)
+@op CD
+int_n:  FETCH.8; if !VM goto int_n2
+        if !IOPLOK goto gpfault
+int_n2: RF[VEC] = OR.32(MDR, 0x200)
+        goto intr
+@op CC
+int3:   RF[VEC] = PASS.32(0x203)
+        goto intr
+@op CE
+into:   if !FOF end
+        RF[VEC] = PASS.32(0x204)
+        goto intr
+
+@op CF
+iret:   NMIUNM
+        SETZ_OS; if PE goto iret_p
+iret_r: call popz
+        RF[TMP1] = PASS.32(MDR); call popt
+        RF[TMP2] = PASS.32(MDR); call popt
+        RF[TMP3] = PASS.32(T); R = RF[TMP1]
+        T = PASS.32(R); R = RF[LIM_CS]
+        _ = SUB.32(R, T); if AC goto gpfault
+        FLAGS = PASS.Z(MDR)
+        R = RF[TMP3]
+        RF[ESP] = PASS.SS(R); R = RF[TMP2]
+        MDR = PASS.32(R); SIDX_CS; call ldseg
+        goto jmp_tmp1

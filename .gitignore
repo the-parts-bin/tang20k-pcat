@@ -1,0 +1,11 @@
+cache/
+build/
+impl/
+sim/obj/
+sim/out/
+*.gprj.user
+__pycache__/
+*.pyc
+*.img
+# Third-party manuals kept locally
+/docs/*.pdf

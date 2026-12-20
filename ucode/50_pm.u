@@ -1,0 +1,609 @@
+// cpu386 microcode: protected mode.
+//
+// Descriptor temporaries (desc_rd): TMP8 the selector, TMP9 the base,
+// TMP10 the raw limit (with the flags nibble in bits 23-20), TMP11 the
+// attributes {byte 6, byte 5}, TMP12 the descriptor's linear address.
+// Control transfers: NCS the new CS selector, TMP1 the new EIP, TMP14 the
+// new CPL.
+
+// ---------------------------------------------------------------------------
+// Faults with an error code (VEC bit 8: there is one): the selector in TMP8
+
+gp_sel: R = RF[TMP8]
+        RF[ERRC] = ANDN.32(R, 3)
+gp_e:   RF[VEC] = PASS.32(0x10D)
+        goto fault
+np_sel: R = RF[TMP8]
+        RF[ERRC] = ANDN.32(R, 3)
+        RF[VEC] = PASS.32(0x10B)
+        goto fault
+ss_sel: R = RF[TMP8]
+        RF[ERRC] = ANDN.32(R, 3)
+        RF[VEC] = PASS.32(0x10C)
+        goto fault
+ts_sel: R = RF[TMP8]
+        RF[ERRC] = ANDN.32(R, 3)
+        RF[VEC] = PASS.32(0x10A)
+        goto fault
+
+// ---------------------------------------------------------------------------
+// Read the descriptor of the selector in MDR. Returns T = its attributes and
+// MDR = the selector; a selector beyond its table gives attributes 0 (no
+// valid type: the caller's checks fault with the selector).
+
+desc_rd: RF[TMP8], T = AND.32(MDR, 0xFFFF)  // (zero-extended: error codes, LAR)
+        _ = AND.32(T, 4)
+        R = RF[GDT_LIM]; if LZ goto dr1
+        R = RF[LIM_LDT]
+dr1:    T = OR.32(T, 7)
+        _ = SUB.32(R, T); R = RF[GDT_BASE]; if AC goto dr_bad
+        _ = AND.32(MDR, 4)
+        if LZ goto dr2
+        R = RF[BASE_LDT]
+dr2:    T = ANDN.32(T, 7)
+        ADDR = ADD.32(R, T)
+        RF[TMP12] = PASS.32(ADDR)
+        RDL.8; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE1; ADDR = ADD.32(ADDR, 5)
+        RDL.8; LANE2; ADDR = ADD.32(ADDR, -4)
+        RF[TMP10] = PASS.32(MDR)
+        RDL.8; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE1; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE2; ADDR = ADD.32(ADDR, 3)
+        RDL.8; LANE3; ADDR = ADD.32(ADDR, -2)
+        RF[TMP9] = PASS.32(MDR)
+        RDL.8; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE1
+        RF[TMP11], T = AND.32(MDR, 0xFFFF); R = RF[TMP8]
+        MDR = PASS.32(R); ret
+dr_bad: RF[TMP11], T = PASS.32(ZERO); R = RF[TMP8]
+        MDR = PASS.32(R); ret
+
+// T = the descriptor's limit in bytes (TMP10, TMP11)
+desc_lim: R = RF[TMP10]
+        T = AND.32(R, 0x000FFFFF); R = RF[TMP11]
+        _ = AND.32(R, -32768)
+        if LZ ret
+        _ = PASS.32(12); CNT_Y
+dl_lp:  T = ADD.32(T, T); CNT_DEC; if !CNT1 goto dl_lp
+        T = OR.32(T, 0xFFF); ret
+
+// Set the descriptor's accessed bit (TMP11, TMP12)
+desc_acc: R = RF[TMP11]
+        _ = AND.32(R, ONE)
+        if !LZ ret
+        RF[TMP11], MDR = OR.32(R, ONE); R = RF[TMP12]
+        ADDR = ADD.32(R, 5)
+        WR.8; SYSACC; ret
+
+// TMP14 = the DPL of the attributes in T
+dpl_of: T = AND.32(T, 0x60)
+        T = SHR.32(T)
+        T = SHR.32(T)
+        T = SHR.32(T)
+        T = SHR.32(T)
+        RF[TMP14] = SHR.32(T); ret
+
+// TMP14 = the CPL. Not CS's RPL alone: right after CR0.PE is set, CS still
+// holds its real-mode value (1007h: RPL 3) while the CPL is 0, and the far
+// jump that follows must stay at 0 (Ultima VII, DOS/4GW)
+cpl_of: if CPL0 goto cpl_0
+        R = RF[SEL_CS]
+        RF[TMP14] = AND.32(R, 3); ret
+cpl_0:  RF[TMP14] = PASS.32(ZERO); ret
+
+// Load a segment register (SIDX) from the descriptor temporaries
+seg_go: call desc_acc
+        call desc_lim
+        RF[LIM:SIDX] = PASS.32(T); R = RF[TMP9]
+        RF[BASE:SIDX] = PASS.32(R); R = RF[TMP8]
+        RF[SEL:SIDX] = PASS.16(R); R = RF[TMP11]
+        RF[ATTR:SIDX] = PASS.32(R); SATTR; ret
+
+// ---------------------------------------------------------------------------
+// Segment register loads in protected mode (MDR the selector, SIDX the
+// register; not CS)
+
+ldseg_p: if VM goto ldseg_v
+        _ = ANDN.16(MDR, 3)
+        if LZ goto lds_null
+        call desc_rd
+        if REGSS goto lds_ss
+        if !T4 goto gp_sel
+        if !T3 goto lds_d
+        if !T1 goto gp_sel
+        if T2 goto lds_p
+lds_d:  if DPLLTCPL goto gp_sel
+        if DPLLTRPL goto gp_sel
+lds_p:  if !T7 goto np_sel
+        goto seg_go
+lds_ss: if RPLNECPL goto gp_sel
+        if DPLNECPL goto gp_sel
+        if !T4 goto gp_sel
+        if T3 goto gp_sel
+        if !T1 goto gp_sel
+        if !T7 goto ss_sel
+        goto seg_go
+// A null selector: unusable (any access faults); not for SS
+lds_null: if REGSS goto gpfault
+        RF[SEL:SIDX] = PASS.16(MDR); SATTR0; ret
+
+// Virtual 8086 mode: as in real mode, with a 64K writable segment
+ldseg_v: RF[LIM:SIDX] = PASS.32(0xFFFF)
+        call ldseg_r
+        RF[ATTR:SIDX] = PASS.32(0xF3); SATTR; ret
+
+// ---------------------------------------------------------------------------
+// CS: load it from the descriptor temporaries with RPL = TMP14 (the new
+// CPL) and jump to TMP1, which must be within the limit
+
+ldcs_go: call desc_acc
+        call desc_lim
+        RF[TMP10] = PASS.32(T); R = RF[TMP1]
+        _ = SUB.32(T, R); if AC goto gpfault
+        R = RF[TMP8]; SIDX_CS
+        T = ANDN.32(R, 3); R = RF[TMP14]
+        RF[SEL_CS] = OR.32(T, R); R = RF[TMP10]
+        RF[LIM_CS] = PASS.32(R); R = RF[TMP9]
+        RF[BASE_CS], T = PASS.32(R); R = RF[TMP11]
+        RF[ATTR_CS] = PASS.32(R); SATTR; R = RF[TMP1]
+        FP = ADD.32(T, R); R = RF[TMP10]
+        _ = ADD.32(T, R); LDFLIM; R = RF[TMP14]
+        _ = PASS.32(R); SETCPL; ret
+// The same with the descriptor read again from NCS (after the temporaries
+// were used for another one)
+ldcs_ncs: R = RF[NCS]
+        MDR = PASS.32(R); call desc_rd
+        goto ldcs_go
+
+// A code segment for a direct far JMP or CALL: non-conforming with
+// RPL <= CPL and DPL = CPL, or conforming with DPL <= CPL; present
+code_chk: if !T3 goto gp_sel
+        if T2 goto cc_conf
+        if RPLGTCPL goto gp_sel
+        if DPLNECPL goto gp_sel
+        if !T7 goto np_sel
+        ret
+cc_conf: if DPLGTCPL goto gp_sel
+        if !T7 goto np_sel
+        ret
+
+// ---------------------------------------------------------------------------
+// Far JMP and CALL in protected mode: TMP1 the offset, MDR the selector
+
+jmpf_p: if VM goto jmpf_r
+        _ = ANDN.16(MDR, 3)
+        if LZ goto gpfault
+        call desc_rd
+        if !T4 goto jf_sys
+        call code_chk
+        call cpl_of
+        call ldcs_go
+        end
+// Through a call gate: no change of privilege
+jf_sys: RF[TS_WHY] = PASS.32(ZERO)
+        goto sys_task
+jf_gate: call gate_chk
+        call gate_tgt
+        if !T7 goto np_sel
+        if T2 goto jf_gc
+        if DPLNECPL goto gp_sel
+jf_gc:  call cpl_of
+        call ldcs_go
+        end
+
+// A call gate (T its attributes): DPL >= CPL and >= RPL, present; anything
+// else faults (task gates and TSSs: #GP for now)
+gate_chk: if !T2 goto gp_sel
+        if T1 goto gp_sel
+        if T0B goto gp_sel
+        if DPLLTCPL goto gp_sel
+        if DPLLTRPL goto gp_sel
+        if !T7 goto np_sel
+        ret
+// The call gate's target: TMP1 its offset, TMP6 its parameter count, TMP7
+// its attributes; NCS and the descriptor of the target code segment (T its
+// attributes: a code segment with DPL <= CPL)
+gate_tgt: RF[TMP7] = PASS.32(T); R = RF[TMP12]
+        ADDR = PASS.32(R)
+        RDL.8; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE1; ADDR = ADD.32(ADDR, 5)
+        RDL.8; LANE2; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE3; ADDR = ADD.32(ADDR, -3)
+        RF[TMP1] = PASS.32(MDR)
+        RDL.8; R = RF[TMP7]
+        RF[TMP6] = AND.32(MDR, 31)
+        T = PASS.32(R)
+        if T3 goto gt_32
+        R = RF[TMP1]
+        RF[TMP1] = AND.32(R, 0xFFFF)    // (a 286 gate: the offset's upper half is not used)
+gt_32:  R = RF[TMP9]
+        RF[NCS] = PASS.16(R)
+        _ = ANDN.16(R, 3)
+        MDR = PASS.32(R); if LZ goto gpfault
+        call desc_rd
+        if !T4 goto gp_sel
+        if !T3 goto gp_sel
+        if DPLGTCPL goto gp_sel
+        ret
+
+callf_p: if VM goto callf_r
+        _ = ANDN.16(MDR, 3)
+        if LZ goto gpfault
+        call desc_rd
+        if !T4 goto cf_sys
+        call code_chk
+        call cpl_of; SETZ_OS
+cf_push: call savesp
+        R = RF[SEL_CS]
+        MDR = PASS.16(R); call pushz
+        R = RF[BASE_CS]
+        T = SUB.32(FP, R)
+        MDR = PASS.32(T); call pushz
+        call ldcs_go
+        end
+// CALL through a call gate: to a more privileged non-conforming segment,
+// with the stack from the TSS and the parameters copied
+cf_sys: RF[TS_WHY] = PASS.32(ONE)
+        goto sys_task
+cf_gate: call gate_chk
+        call gate_tgt
+        if !T7 goto np_sel
+        if T2 goto cf_same
+        if DPLLTCPL goto cf_inner
+cf_same: R = RF[TMP7]; call cpl_of
+        T = PASS.32(R); SETZ_16
+        if !T3 goto cf_push
+        SETZ_32; goto cf_push
+cf_inner: call dpl_of
+        R = RF[TMP7]
+        T = PASS.32(R); SETZ_16
+        if !T3 goto cfi_z
+        SETZ_32
+cfi_z:  call stk_tss
+        R = RF[OSS]
+        MDR = PASS.32(R); call pushz
+        R = RF[TMP5]
+        MDR = PASS.32(R); call pushz
+        // the parameters, highest first, from the old stack
+        R = RF[TMP6]
+        _ = PASS.32(R); CNT_Y
+        if CNTZ goto cfi_cs
+        R = RF[TMP5]
+        RF[TMP3] = PASS.32(R)
+cfi_skip: R = RF[TMP3]
+        T = ADD.32(R, SZW); CNT_DEC
+        RF[TMP3] = PASS.32(T); if !CNTZ goto cfi_skip
+        R = RF[TMP6]
+        _ = PASS.32(R); CNT_Y
+cfi_lp: R = RF[TMP3]
+        T = SUB.32(R, SZW); CNT_DEC
+        RF[TMP3] = PASS.32(T); R = RF[OSS_BASE]
+        ADDR = ADD.32(R, T)
+        RD.Z
+        call pushz
+        if !CNTZ goto cfi_lp
+cfi_cs: R = RF[OCS]
+        MDR = PASS.16(R); call pushz
+        R = RF[BASE_CS]
+        T = SUB.32(FP, R)
+        MDR = PASS.32(T); call pushz
+        call ldcs_ncs
+        end
+
+// ---------------------------------------------------------------------------
+// The stack of privilege level TMP14 from the TSS: the old SS (OSS), ESP
+// (TMP5), CS (OCS) and the old SS's base (OSS_BASE) saved; the new SS
+// loaded and checked (#TS), ESP set; the CPL becomes TMP14
+
+stk_tss: R = RF[SEL_SS]
+        RF[OSS] = PASS.32(R); R = RF[ESP]
+        RF[TMP5] = PASS.32(R); R = RF[SEL_CS]
+        RF[OCS] = PASS.32(R); R = RF[BASE_SS]
+        RF[OSS_BASE] = PASS.32(R); R = RF[ATTR_TR]
+        T = PASS.32(R); R = RF[TMP14]
+        T = ADD.32(R, R); if !T3 goto st_286
+        T = ADD.32(T, T)
+        T = ADD.32(T, T)
+        T = ADD.32(T, 4)
+        RF[TMP3] = PASS.32(T); SIDX_SS
+        T = ADD.32(T, 5); R = RF[LIM_TR]
+        _ = SUB.32(R, T); if AC goto st_ts
+        R = RF[TMP3]
+        T = PASS.32(R); R = RF[BASE_TR]
+        ADDR = ADD.32(R, T)
+        RD.32; SYSACC; ADDR = ADD.32(ADDR, 4)
+        RF[NESP] = PASS.32(MDR)
+        RD.16; SYSACC; goto st_ss
+st_286: T = ADD.32(T, 2)
+        RF[TMP3] = PASS.32(T); SIDX_SS
+        T = ADD.32(T, 3); R = RF[LIM_TR]
+        _ = SUB.32(R, T); if AC goto st_ts
+        R = RF[TMP3]
+        T = PASS.32(R); R = RF[BASE_TR]
+        ADDR = ADD.32(R, T)
+        RD.16; SYSACC; ADDR = ADD.32(ADDR, 2)
+        RF[NESP] = PASS.16(MDR)
+        RD.16; SYSACC
+// MDR the new SS: RPL and DPL = the new CPL, a writable data segment
+st_ss:  R = RF[TMP14]
+        _ = PASS.32(R); SETCPL
+        _ = ANDN.16(MDR, 3)
+        if LZ goto st_tss0
+        call desc_rd
+        if RPLNECPL goto ts_sel
+        if DPLNECPL goto ts_sel
+        if !T4 goto ts_sel
+        if T3 goto ts_sel
+        if !T1 goto ts_sel
+        if !T7 goto ss_sel
+        call seg_go
+        R = RF[NESP]
+        RF[ESP] = PASS.32(R); ret
+st_tss0: RF[TMP8] = PASS.32(ZERO)
+        goto ts_sel
+// The TSS too short: #TS(TSS)
+st_ts:  R = RF[SEL_TR]
+        RF[TMP8] = PASS.32(R)
+        goto ts_sel
+
+// ---------------------------------------------------------------------------
+// Interrupts and exceptions in protected mode: VEC the vector, with bit 8
+// set if ERRC has an error code to push, bit 9 for INT n, INT3, INTO
+// (the gate's DPL must then be >= CPL)
+
+intr_pm: R = RF[VEC]
+        T = AND.32(R, 0xFF)
+        T = ADD.32(T, T)
+        T = ADD.32(T, T)
+        T = ADD.32(T, T); R = RF[IDT_LIM]
+        RF[TMP13] = OR.32(T, 2)
+        T = OR.32(T, 7)
+        _ = SUB.32(R, T); R = RF[IDT_BASE]; if AC goto int_gp
+        T = ANDN.32(T, 7)
+        ADDR = ADD.32(R, T)
+        RDL.8; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE1; ADDR = ADD.32(ADDR, 5)
+        RDL.8; LANE2; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE3; ADDR = ADD.32(ADDR, -5)
+        RF[TMP1] = PASS.32(MDR)
+        RDL.8; ADDR = ADD.32(ADDR, ONE)
+        RDL.8; LANE1; ADDR = ADD.32(ADDR, 2)
+        RF[NCS] = PASS.16(MDR)
+        RDL.8
+        T = PASS.8(MDR); R = RF[VEC]
+        RF[TMP7] = PASS.32(T)
+        if T4 goto int_gp
+        if !T2 goto int_gp
+        _ = AND.32(R, 0x200)
+        if LZ goto int_dpl
+        if DPLLTCPL goto int_gp
+int_dpl: if !T7 goto int_np
+        if !T1 goto int_task
+        if T3 goto int_g32
+        R = RF[TMP1]
+        RF[TMP1] = AND.32(R, 0xFFFF)    // (a 286 gate: the offset's upper half is not used)
+int_g32: R = RF[NCS]
+        _ = ANDN.16(R, 3)
+        MDR = PASS.32(R); if LZ goto gpfault
+        call desc_rd
+        if !T4 goto gp_sel
+        if !T3 goto gp_sel
+        if DPLGTCPL goto gp_sel
+        if !T7 goto np_sel
+        if T2 goto int_same
+        if DPLLTCPL goto int_inner
+int_same: if VM goto gp_sel
+        call cpl_of
+        R = RF[TMP7]
+        T = PASS.32(R); SETZ_16
+        if !T3 goto int_push
+        SETZ_32
+int_push: MDR = PASS.32(FLAGS); call pushz
+        R = RF[SEL_CS]
+        MDR = PASS.16(R); call pushz
+int_eip: R = RF[BASE_CS]
+        T = SUB.32(FP, R)
+        MDR = PASS.32(T); call pushz
+        R = RF[VEC]
+        _ = AND.32(R, 0x100)
+        if LZ goto int_fl
+        R = RF[ERRC]
+        MDR = PASS.32(R); call pushz
+// Flags: TF, NT, RF, VM clear; IF clear for an interrupt gate
+int_fl: R = RF[TMP7]; INTFL_P
+        T = PASS.32(R)
+        if T0B goto int_cs
+        CLI
+int_cs: call ldcs_ncs
+        end
+// A task gate (type 5; 4, C, D are not gates for interrupts)
+int_task: if T3 goto int_gp
+        if !T0B goto int_gp
+        RF[TS_WHY] = PASS.32(5); R = RF[NCS]
+        MDR = PASS.32(R); goto ts_gate
+int_gp: R = RF[TMP13]
+        RF[ERRC] = PASS.32(R)
+        goto gp_e
+int_np: R = RF[TMP13]
+        RF[ERRC] = PASS.32(R)
+        RF[VEC] = PASS.32(0x10B)
+        goto fault
+
+// To a more privileged level: the stack from the TSS; from virtual 8086
+// mode (only to level 0) the segment registers are pushed and cleared
+int_inner: call dpl_of
+        if !VM goto ii_go
+        R = RF[TMP14]
+        _ = PASS.32(R)
+        if !LZ goto gp_sel
+ii_go:  R = RF[TMP7]
+        T = PASS.32(R); SETZ_16
+        if !T3 goto ii_z
+        SETZ_32
+ii_z:   if VM goto ii_vm
+        call stk_tss
+        R = RF[OSS]
+        MDR = PASS.32(R); call pushz
+        R = RF[TMP5]
+        MDR = PASS.32(R); call pushz
+        MDR = PASS.32(FLAGS); call pushz
+        goto ii_cs
+// From virtual 8086 mode: EFLAGS (with VM) kept, VM cleared before the
+// new stack is loaded
+ii_vm:  RF[TMP0] = PASS.32(FLAGS); INTFL_P
+        call stk_tss
+        R = RF[SEL_GS]
+        MDR = PASS.16(R); call pushz
+        R = RF[SEL_FS]
+        MDR = PASS.16(R); call pushz
+        R = RF[SEL_DS]
+        MDR = PASS.16(R); call pushz
+        R = RF[SEL_ES]
+        MDR = PASS.16(R); call pushz
+        R = RF[OSS]
+        MDR = PASS.32(R); call pushz
+        R = RF[TMP5]
+        MDR = PASS.32(R); call pushz
+        R = RF[TMP0]
+        MDR = PASS.32(R); call pushz
+        SIDX_GS
+        RF[SEL_GS] = PASS.32(ZERO); SATTR0
+        SIDX_FS
+        RF[SEL_FS] = PASS.32(ZERO); SATTR0
+        SIDX_DS
+        RF[SEL_DS] = PASS.32(ZERO); SATTR0
+        SIDX_ES
+        RF[SEL_ES] = PASS.32(ZERO); SATTR0
+ii_cs:  R = RF[OCS]
+        MDR = PASS.16(R); call pushz
+        goto int_eip
+
+// ---------------------------------------------------------------------------
+// IRET in protected mode (Z the operand size): TMP1 EIP, NCS CS, TMP3
+// EFLAGS popped; T the stack pointer after them
+
+iret_p: if VM goto iret_v
+        if FNT goto iret_task
+        call popz
+        RF[TMP1] = PASS.32(MDR); call popt
+        RF[NCS] = PASS.16(MDR); call popt
+        RF[TMP3] = PASS.32(MDR)
+// EFLAGS now (as the CPL allows): VM set (level 0 only) is a return to
+// virtual 8086 mode
+        FLAGS = PASS.Z(MDR); WF_IRET
+        RF[TMP4] = PASS.32(T); if VM goto iret_tov86
+        R = RF[NCS]
+        _ = ANDN.16(R, 3)
+        MDR = PASS.32(R); if LZ goto gpfault
+        call ret_cs
+        if RPLGTCPL goto ip_outer
+// The same level
+        R = RF[TMP4]
+        RF[ESP] = PASS.SS(R)
+        call cpl_of
+        call ldcs_go
+        end
+// To an outer level: ESP and SS popped too
+ip_outer: RF[TMP3] = PASS.32(ZERO)
+        R = RF[TMP4]
+        T = PASS.32(R); goto ret_outer
+
+// The code segment a far return or IRET goes to (MDR its selector):
+// RPL >= CPL; non-conforming DPL = RPL, conforming DPL <= RPL; present
+ret_cs: call desc_rd
+        if !T4 goto gp_sel
+        if !T3 goto gp_sel
+        if RPLLTCPL goto gp_sel
+        if T2 goto rc_conf
+        if DPLLTRPL goto gp_sel
+rc_conf: if DPLGTRPL goto gp_sel
+        if !T7 goto np_sel
+        ret
+
+// Return to an outer level: T the offset of the outer ESP on the stack
+// (Z wide), TMP3 an amount to add to it (RETF n), NCS the CS, TMP1 EIP
+ret_outer: call popt
+        RF[NESP] = PASS.32(MDR); call popt
+        RF[TMP6] = PASS.16(MDR); R = RF[NCS]
+        RF[TMP14] = AND.32(R, 3)
+        R = RF[TMP14]
+        _ = PASS.32(R); SETCPL
+        R = RF[TMP6]
+        _ = ANDN.16(R, 3)
+        MDR = PASS.32(R); if LZ goto gpfault
+        call desc_rd
+        if RPLNECPL goto gp_sel
+        if DPLNECPL goto gp_sel
+        if !T4 goto gp_sel
+        if T3 goto gp_sel
+        if !T1 goto gp_sel
+        if !T7 goto ss_sel
+        SIDX_SS; call seg_go
+        R = RF[NESP]
+        T = PASS.32(R); R = RF[TMP3]
+        RF[ESP] = ADD.SS(T, R)
+        call ldcs_ncs
+        // data segment registers the new level may not use become null
+        SIDX_ES; call seg_chk
+        SIDX_DS; call seg_chk
+        SIDX_FS; call seg_chk
+        SIDX_GS; call seg_chk
+        end
+seg_chk: R = RF[ATTR:SIDX]
+        T = PASS.32(R)
+        if !T3 goto sc_dpl
+        if T2 ret
+sc_dpl: if !DPLLTCPL ret
+        RF[SEL:SIDX] = PASS.32(ZERO); SATTR0; ret
+
+// IRET to virtual 8086 mode (from level 0, a 32-bit IRET with VM set):
+// ESP, SS, ES, DS, FS, GS popped as well
+iret_tov86: call popt
+        RF[NESP] = PASS.32(MDR); call popt
+        RF[TMP6] = PASS.32(MDR); call popt
+        RF[TMP5] = PASS.32(MDR); call popt
+        RF[TMP0] = PASS.32(MDR); call popt
+        RF[TMP13] = PASS.32(MDR); call popt
+        SIDX_GS; call ldseg_v
+        R = RF[TMP13]; SIDX_FS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP0]; SIDX_DS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP5]; SIDX_ES
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP6]; SIDX_SS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[NCS]; SIDX_CS
+        MDR = PASS.32(R); call ldseg_v
+        R = RF[TMP3]
+        FLAGS = PASS.32(R); WF_IRET
+        R = RF[NESP]
+        RF[ESP] = PASS.32(R)
+        R = RF[TMP1]
+        T = PASS.16(R); R = RF[BASE_CS]
+        FP = ADD.32(R, T)
+        _ = PASS.32(3); SETCPL
+        end
+
+// IRET in virtual 8086 mode: only with IOPL 3, then as in real mode
+iret_v: if !IOPLOK goto gpfault
+        goto iret_r
+
+// ---------------------------------------------------------------------------
+// RETF in protected mode (Z the operand size, TMP3 the bytes to release)
+
+retf_p: call popz
+        RF[TMP1] = PASS.32(MDR); call popt
+        RF[NCS] = PASS.16(MDR); R = RF[TMP3]
+        T = ADD.SS(T, R)
+        RF[TMP4] = PASS.32(T); R = RF[NCS]
+        _ = ANDN.16(R, 3)
+        MDR = PASS.32(R); if LZ goto gpfault
+        call ret_cs
+        R = RF[TMP4]
+        T = PASS.32(R); if RPLGTCPL goto ret_outer
+        RF[ESP] = PASS.SS(T)
+        call cpl_of
+        call ldcs_go
+        end

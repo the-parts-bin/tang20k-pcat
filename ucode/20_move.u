@@ -1,0 +1,471 @@
+// cpu386 microcode: moves, the stack, segment registers, strings, I/O.
+
+// ---------------------------------------------------------------------------
+// MOV
+
+@op 88,89
+mov_er: FETCH.8; LDMODRM; R = RF[REG].Z; callea ea_tbl
+        RF[RM].Z = PASS.Z(R); end
+        R = RF[REG].Z
+        MDR = PASS.Z(R); CHKW; WR.Z; end
+@op 8A,8B
+// (memory: the register written by the read, MDR its data)
+mov_ge: FETCH.8; LDMODRM; R = RF[RM].Z; callea ea_tbl
+        RF[REG].Z = PASS.Z(R); end
+        CHKR; RD.Z; RF[REG].Z = PASS.Z(MDR); end
+@op C6,C7
+mov_ei: FETCH.8; LDMODRM
+        if !REG0 goto ud
+        if MOD3 goto mov_eir
+        R = RF[RM].32; callsw EA ea_tbl
+        FETCH.Z; goto wrmem_e
+mov_eir: FETCH.Z
+        RF[RM].Z = PASS.Z(MDR); end
+@op B0-B7
+mov_ri8: FETCH.8
+        RF[OPR].8 = PASS.8(MDR); end
+@op B8-BF
+mov_ri: FETCH.OS
+        RF[OPR].OS = PASS.OS(MDR); end
+@op A0,A1
+mov_am: FETCH.AS; SEGDS
+        T = PASS.AS(MDR)
+        CHKR; RD.Z; RF[EAX].Z = PASS.Z(MDR); end
+@op A2,A3
+mov_ma: FETCH.AS; SEGDS; R = RF[EAX]
+        T = PASS.AS(MDR)
+        MDR = PASS.Z(R); goto wrmem_e
+
+// MOV r/m, Sreg
+@op 8C
+mov_rs: FETCH.8; LDMODRM; SETZ_16; if MOD3 goto mov_rsr
+        SIDX_REG; if SRBAD goto ud
+        R = RF[RM].32; callsw EA ea_tbl
+        R = RF[SEL:SIDX]
+        MDR = PASS.16(R); goto wrmem_e
+mov_rsr: SIDX_REG; if SRBAD goto ud
+        R = RF[SEL:SIDX]
+        RF[RM].OS = PASS.OS(R); end
+// MOV Sreg, r/m (not CS)
+@op 8E
+mov_sr: FETCH.8; LDMODRM; SETZ_16
+        SIDX_REG; if SRLDBAD goto ud
+        call ld_rm
+        call ldseg
+        IRQINH; end
+
+// Load a segment register: MDR the selector, SIDX the register
+ldseg:  if PE goto ldseg_p
+        goto ldseg_r
+
+@op 8D
+lea:    FETCH.8; LDMODRM; callea ea_tbl
+        goto ud
+        RF[REG].OS = PASS.OS(T); end
+
+@op 86,87 lock
+xchg:   FETCH.8; LDMODRM; R = RF[RM].Z; call ld_rm2
+        R = RF[REG].Z
+        RF[REG].Z = PASS.Z(MDR)
+        MDR = PASS.Z(R); goto st_rm_e
+@op 91-97
+xchg_a: R = RF[OPR].OS
+        T = PASS.OS(R); R = RF[EAX]
+        RF[OPR].OS = PASS.OS(R)
+        RF[EAX].OS = PASS.OS(T); end
+@op 90
+nop:    end
+
+// No coprocessor (as a 386 without a 387, CR0.EM clear): ESC decodes its
+// operand and does nothing (FNSTSW to memory leaves it as it was: software
+// finds no FPU); #NM with EM or TS set. WAIT: #NM with TS and MP set.
+@op 9B
+fwait:  if TSMP goto nmfault
+        end
+@op D8-DF
+esc:    FETCH.8; LDMODRM; if EMTS goto nmfault
+        if MOD3 end
+        R = RF[RM].32; callsw EA ea_tbl
+        end
+nmfault: RF[VEC] = PASS.32(7)
+        goto fault
+
+@op D7
+xlat:   R = RF[EAX]; SEGDS
+        T = PASS.8(R); R = RF[EBX]; SETZ_8
+        T = ADD.AS(R, T); call rdmem
+        RF[EAX].8 = PASS.8(MDR); end
+
+// ---------------------------------------------------------------------------
+// The stack
+
+@op 50-57 zos
+push_r: R = RF[OPR].OS; PUSHPREP
+        MDR = PASS.OS(R); CHKW; WR.Z
+        RF[ESP] = PASS.SS(T); end
+@op 58-5F zos
+pop_r:  LDTSP
+        CHKR; RD.Z; RF[ESP] = ADD.SS(T, SZW)
+        RF[OPR].OS = PASS.OS(MDR); end
+@op 68
+push_i: FETCH.OS; SETZ_OS; goto pushz_e
+@op 6A
+push_i8: FETCHS; SETZ_OS; goto pushz_e
+
+// PUSH r/m (FF /6)
+
+// POP r/m: the address uses the incremented stack pointer, which is put
+// back while the operand is written (it may fault)
+@op 8F
+pop_rm: FETCH.8; LDMODRM
+        if !REG0 goto ud
+        call popz
+        if MOD3 goto pop_rmr
+        RF[TMP0] = PASS.32(MDR); R = RF[ESP]
+        RF[TMP2] = PASS.32(R)
+        RF[ESP] = PASS.SS(T)
+        RF[TMP1] = PASS.32(T)
+        R = RF[RM].32; callsw EA ea_tbl
+        R = RF[TMP2]
+        RF[ESP] = PASS.32(R); R = RF[TMP0]
+        MDR = PASS.Z(R); call wrmem
+        R = RF[TMP1]
+        RF[ESP] = PASS.SS(R); end
+pop_rmr: RF[ESP] = PASS.SS(T)
+        RF[RM].Z = PASS.Z(MDR); end
+
+@op 06,0E,16,1E
+push_s: SIDX_OP43
+// With a 32-bit operand size the stack moves by 4 but only 16 bits are written
+push_s2: R = RF[SEL:SIDX]
+        MDR = PASS.16(R); R = RF[ESP]; SEGSS_F
+        T = SUB.SS(R, SZO)
+        CHKW; WR.16; RF[ESP] = PASS.SS(T); end
+@op 0FA0,0FA8
+push_fs: SIDX_OP53; goto push_s2
+@op 07,17,1F
+pop_s:  SIDX_OP43
+// (the new ESP with the old stack's size, merged into the whole register
+// before POP SS loads the new one, then written whole: the increment is
+// the old SS's B bit's, as on the 386; test386's test 9, DOS/4GW)
+pop_s2: R = RF[ESP]; SEGSS_F
+        T = PASS.SS(R)
+        CHKR; RD.16; T = ADD.SS(T, SZO)
+        RF[TMP0] = PASS.32(R)
+        RF[TMP0] = PASS.SS(T)
+        call ldseg
+        R = RF[TMP0]
+        RF[ESP] = PASS.32(R); IRQINH; end
+@op 0FA1,0FA9
+pop_fs: SIDX_OP53; goto pop_s2
+
+@op 9C
+pushf:  SETZ_OS; if !VM goto pushf1
+        if !IOPLOK goto gpfault
+pushf1:        MDR = PASS.OS(FLAGS); goto pushz_e
+@op 9D
+popf:   SETZ_OS; if !VM goto popf1
+        if !IOPLOK goto gpfault
+popf1:  call popz
+        RF[ESP] = PASS.SS(T)
+        FLAGS = PASS.Z(MDR); end
+
+// PUSHA: the stack pointer moves first, then the registers go upwards
+// from EDI (as a 386 does: what a stack fault leaves written depends on it)
+@op 60
+pusha:  SETZ_OS; R = RF[ESP]
+        RF[TMP0] = PASS.32(R)
+        T = PASS.32(SZW)
+        T = ADD.32(T, T)
+        T = ADD.32(T, T)
+        T = ADD.32(T, T)
+        T = SUB.SS(R, T)
+        RF[TMP1] = PASS.32(T); R = RF[EDI]
+        MDR = PASS.OS(R); call stt
+        R = RF[ESI]
+        MDR = PASS.OS(R); call stt
+        R = RF[EBP]
+        MDR = PASS.OS(R); call stt
+        R = RF[TMP0]
+        MDR = PASS.OS(R); call stt
+        R = RF[EBX]
+        MDR = PASS.OS(R); call stt
+        R = RF[EDX]
+        MDR = PASS.OS(R); call stt
+        R = RF[ECX]
+        MDR = PASS.OS(R); call stt
+        R = RF[EAX]
+        MDR = PASS.OS(R); call stt
+        R = RF[TMP1]
+        RF[ESP] = PASS.SS(R); end
+// Store MDR (width Z) at SS:T, T moves up
+stt:    SEGSS_F
+        CHKW; WR.Z; T = ADD.SS(T, SZW); ret
+@op 61
+popa:   SETZ_OS; call popz
+        RF[EDI].OS = PASS.OS(MDR); call popt
+        RF[ESI].OS = PASS.OS(MDR); call popt
+        RF[EBP].OS = PASS.OS(MDR); call popt
+        RF[TMP0] = PASS.32(MDR); call popt
+        RF[EBX].OS = PASS.OS(MDR); call popt
+        RF[EDX].OS = PASS.OS(MDR); call popt
+        RF[ECX].OS = PASS.OS(MDR); call popt
+        RF[EAX].OS = PASS.OS(MDR); R = RF[TMP0]; if !OS32 goto popa_e
+// POPAD: ESP's high half from the ESP it pops (seen with a 16-bit stack)
+        RF[ESP] = PASS.32(R)
+popa_e: RF[ESP] = PASS.SS(T); end
+
+// ENTER size, level
+@op C8
+enter:  FETCH.16; SETZ_OS; call savesp
+        RF[TMP0] = PASS.32(MDR); FETCH.8
+        _ = AND.8(MDR, 31); CNT_Y; R = RF[EBP]
+        RF[TMP2] = PASS.32(R)
+        MDR = PASS.OS(R); call pushz
+        R = RF[ESP]
+// (the frame pointer: all of ESP after the push, so with a 16-bit stack
+// its upper half too, as on the 386: test386's test 1Ah)
+        RF[TMP1] = PASS.32(R); if CNTZ goto ent_done
+        CNT_DEC
+ent_lp: if CNTZ goto ent_last
+        R = RF[TMP2]
+        T = SUB.SS(R, SZO); SEGSS_F
+        RF[TMP2] = PASS.32(T); call rdmem
+        call pushz
+        CNT_DEC; goto ent_lp
+ent_last: R = RF[TMP1]
+        MDR = PASS.OS(R); call pushz
+// The final stack top is probed first with a write: ENTER faults whenever a
+// write there would, as on the 386 (test386's test 1Ah: a write's page
+// fault), with EBP and ESP as they were. The byte is in the new frame,
+// below the pushes (no frame: the push of EBP checked it, no probe)
+ent_done: R = RF[TMP0]
+        _ = PASS.32(R); R = RF[ESP]
+        T = PASS.32(R); R = RF[TMP0]; if LZ goto ent_set
+        T = SUB.SS(T, R); SEGSS_F
+        CHKW; WR.8
+ent_set: RF[ESP] = PASS.SS(T); R = RF[TMP1]
+        RF[EBP].OS = PASS.OS(R); end
+@op C9
+leave:  R = RF[EBP]; SETZ_OS
+        T = PASS.SS(R); call popt
+        RF[ESP] = PASS.SS(T)
+        RF[EBP].OS = PASS.OS(MDR); end
+
+// ---------------------------------------------------------------------------
+// Strings: one iteration a subroutine; REP loops check for interrupts
+
+@op A4,A5
+movs:   if REP goto movs_r
+        call movs1
+        end
+movs_r: R = RF[ECX]
+        _ = PASS.AS(R); if AZ end
+movs_l: call movs1
+        RF[ECX] = SUB.AS(R, ONE); if AZ end
+        if !IRQ goto movs_l
+        goto str_irq
+// One element; returns R = ECX. ESI and EDI change after the write (a
+// fault leaves them)
+movs1:  R = RF[ESI]; SEGDS
+        T = PASS.AS(R)
+        CHKR; RD.Z; RF[TMP0] = ADD.AS(T, DSZ); R = RF[EDI]
+        T = PASS.AS(R); SEGES_F
+        CHKW; WR.Z; RF[EDI] = ADD.AS(R, DSZ); R = RF[TMP0]
+        RF[ESI] = PASS.AS(R); R = RF[ECX]; ret
+// An interrupt in a repeated string instruction with more to do: it
+// starts again after the interrupt
+str_irq: R = RF[EIP0]
+        FP = PASS.32(R); end
+
+// An interrupt is pending in a repeated string instruction: if there is
+// more to do, return to the instruction after it
+str_int: _ = PASS.AS(T); if AZ end
+        R = RF[EIP0]
+        FP = PASS.32(R); end
+
+@op A6,A7
+cmps:   if REP goto cmps_r
+        call cmps1
+        end
+cmps_r: R = RF[ECX]
+        T = PASS.AS(R)
+cmps_l: _ = PASS.AS(T); if AZ end
+        call cmps1
+        R = RF[ECX]
+        RF[ECX], T = SUB.AS(R, ONE); if REPSTOP end
+        if !IRQ goto cmps_l
+        goto str_int
+cmps1:  R = RF[ESI]; SEGDS
+        T = PASS.AS(R); call rdmem
+        RF[TMP0] = PASS.32(MDR); R = RF[EDI]; SEGES_F
+        T = PASS.AS(R); call rdmem
+        R = RF[TMP0]
+        _ = SUB.Z(R, MDR); F; R = RF[ESI]
+        RF[ESI] = ADD.AS(R, DSZ); R = RF[EDI]
+        RF[EDI] = ADD.AS(R, DSZ); ret
+
+@op AA,AB
+stos:   if REP goto stos_r
+        call stos1
+        end
+stos_r: R = RF[ECX]
+        _ = PASS.AS(R); if AZ end
+stos_l: call stos1
+        RF[ECX] = SUB.AS(R, ONE); if AZ end
+        if !IRQ goto stos_l
+        goto str_irq
+stos1:  R = RF[EDI]; SEGES_F
+        T = PASS.AS(R); R = RF[EAX]
+        MDR = PASS.Z(R); R = RF[EDI]
+        CHKW; WR.Z; RF[EDI] = ADD.AS(R, DSZ); R = RF[ECX]; ret
+
+@op AC,AD
+lods:   if REP goto lods_r
+        call lods1
+        end
+lods_r: R = RF[ECX]
+        _ = PASS.AS(R); if AZ end
+lods_l: call lods1
+        RF[ECX] = SUB.AS(R, ONE); if AZ end
+        if !IRQ goto lods_l
+        goto str_irq
+lods1:  R = RF[ESI]; SEGDS
+        T = PASS.AS(R)
+        CHKR; RD.Z; RF[ESI] = ADD.AS(R, DSZ)
+        RF[EAX].Z = PASS.Z(MDR); R = RF[ECX]; ret
+
+@op AE,AF
+scas:   if REP goto scas_r
+        call scas1
+        end
+scas_r: R = RF[ECX]
+        T = PASS.AS(R)
+scas_l: _ = PASS.AS(T); if AZ end
+        call scas1
+        R = RF[ECX]
+        RF[ECX], T = SUB.AS(R, ONE); if REPSTOP end
+        if !IRQ goto scas_l
+        goto str_int
+scas1:  R = RF[EDI]; SEGES_F
+        T = PASS.AS(R); call rdmem
+        R = RF[EAX]
+        _ = SUB.Z(R, MDR); F; R = RF[EDI]
+        RF[EDI] = ADD.AS(R, DSZ); ret
+
+@op 6C,6D
+ins:    if REP goto ins_r
+        call ins1
+        end
+ins_r:  R = RF[ECX]
+        T = PASS.AS(R)
+ins_l:  _ = PASS.AS(T); if AZ end
+        call ins1
+        R = RF[ECX]
+        RF[ECX], T = SUB.AS(R, ONE); if !IRQ goto ins_l
+        goto str_int
+ins1:   R = RF[EDX]
+        ADDR = PASS.16(R); call io_chk
+        IN.Z
+        R = RF[EDI]; SEGES_F
+        T = PASS.AS(R); call wrmem
+        R = RF[EDI]
+        RF[EDI] = ADD.AS(R, DSZ); ret
+
+@op 6E,6F
+outs:   if REP goto outs_r
+        call outs1
+        end
+outs_r: R = RF[ECX]
+        T = PASS.AS(R)
+outs_l: _ = PASS.AS(T); if AZ end
+        call outs1
+        R = RF[ECX]
+        RF[ECX], T = SUB.AS(R, ONE); if !IRQ goto outs_l
+        goto str_int
+outs1:  R = RF[EDX]
+        ADDR = PASS.16(R); call io_chk
+        R = RF[ESI]; SEGDS
+        T = PASS.AS(R); call rdmem
+        R = RF[EDX]
+        ADDR = PASS.16(R)
+        OUT.Z
+        R = RF[ESI]
+        RF[ESI] = ADD.AS(R, DSZ); ret
+
+// ---------------------------------------------------------------------------
+// I/O
+
+@op E4,E5
+in_i:   FETCH.8
+        ADDR = PASS.8(MDR); call io_chk
+in_go:  IN.Z
+        RF[EAX].Z = PASS.Z(MDR); end
+@op EC,ED
+in_d:   R = RF[EDX]
+        ADDR = PASS.16(R); call io_chk
+        goto in_go
+@op E6,E7
+out_i:  FETCH.8
+        ADDR = PASS.8(MDR); call io_chk
+out_go: R = RF[EAX]
+        MDR = PASS.Z(R)
+        OUT.Z; end
+@op EE,EF
+out_d:  R = RF[EDX]
+        ADDR = PASS.16(R); call io_chk
+        goto out_go
+
+// I/O permission (ADDR the port, Z the size): with CPL > IOPL, or in virtual
+// 8086 mode, the 386 TSS's bitmap must have a 0 for each byte
+io_chk: if !PE ret
+        if VM goto ioc
+        if IOPLOK ret
+ioc:    RF[TMP0] = PASS.32(ADDR); R = RF[ATTR_TR]
+        T = PASS.32(R)
+        if !T3 goto gpfault
+        T = SHR.32(ADDR)
+        T = SHR.32(T)
+        T = SHR.32(T); R = RF[BASE_TR]
+        RF[TMP1] = PASS.32(T)
+        ADDR = ADD.32(R, 0x66)
+        RD.16; SYSACC; R = RF[TMP1]
+        T = ADD.32(MDR, R); R = RF[LIM_TR]
+        T = ADD.32(T, ONE)
+        _ = SUB.32(R, T); R = RF[BASE_TR]; if AC goto gpfault
+        T = SUB.32(T, ONE)
+        ADDR = ADD.32(R, T)
+        RD.16; SYSACC; R = RF[TMP0]
+        RF[TMP1] = PASS.32(MDR)
+        _ = AND.32(R, 7); CNT_Y
+        T = PASS.32(15)
+        if W32 goto ioc_m
+        T = PASS.32(3)
+        if !W8 goto ioc_m
+        T = PASS.32(ONE)
+ioc_m:  if CNTZ goto ioc_t
+ioc_sh: T = ADD.32(T, T); CNT_DEC; if !CNT1 goto ioc_sh
+ioc_t:  R = RF[TMP1]
+        _ = AND.32(T, R)
+        R = RF[TMP0]; if !LZ goto gpfault
+        ADDR = PASS.32(R); ret
+
+// ---------------------------------------------------------------------------
+// Others
+
+@op F4
+hlt:    if !CPL0 goto gpfault
+hlt1:   HALT; if !IRQ goto hlt1
+        end
+
+@op 62
+bound:  FETCH.8; LDMODRM; SETZ_OS; if MOD3 goto ud
+        R = RF[RM].32; callsw EA ea_tbl
+        call rdmem
+        RF[TMP0] = PASS.32(MDR)
+        T = ADD.AS(T, SZO); call rdmem
+        R = RF[REG].Z
+        _ = SUB.Z(MDR, R); if ALT goto bndfault
+        T = PASS.32(R); R = RF[TMP0]
+        _ = SUB.Z(T, R); if ALT goto bndfault
+        end
