@@ -151,6 +151,7 @@ module pcat #(
 
     logic        c_req, c_ack, c_io, c_we, c_code, c_inta, c_abort;
     wire         c_ackg;                // (an acknowledge likely now: a cache hit's clock)
+    wire         c_ackw;                // (and a write's, posted, likely now)
     logic [31:0] c_addr, c_wd, c_rd;    // (c_wd: from a request's second clock)
     wire   [9:0] c_perf;
     logic  [3:0] c_be;
@@ -159,7 +160,7 @@ module pcat #(
     cpu386 #(.UCODE0(UCODE0), .UCODE1(UCODE1), .OPTAB(OPTAB)) cpu (
         .clk(clk), .rst(rst || cpu_rst),
         .m_req(c_req), .m_we(c_we), .m_io(c_io), .m_code(c_code), .m_inta(c_inta),
-        .m_addr(c_addr), .m_be(c_be), .m_wdata(c_wd), .m_abort(c_abort), .m_ack(c_ack), .m_ackg(c_ackg), .m_rdata(c_rd),
+        .m_addr(c_addr), .m_be(c_be), .m_wdata(c_wd), .m_abort(c_abort), .m_ack(c_ack), .m_ackg(c_ackg), .m_ackw(c_ackw), .m_rdata(c_rd),
         .intr(intr), .nmi(1'b0), .halted(c_halted), .inst(dbg_inst), .fetch_at(dbg_fetch),
         .dbg_eip(c_eip), .dbg_sel(c_sel), .dbg_mode(c_mode), .dbg_vec(c_vec),
         .shutdown(c_shutdown), .perf(c_perf)
@@ -299,15 +300,27 @@ module pcat #(
     // (the request's word, its write and bytes, registered in B_IDLE: the
     // CPU holds them until the acknowledge, so B_CACHE's hit and its
     // acknowledge come from registers, not the CPU's address logic)
+    // (and for a posted write, which the CPU has left: its address, where
+    // it goes, and its data, from the clock after)
     logic [20:0] r_word;
-    logic        r_we;
+    logic        r_we, r_ram, r_vmem;
     logic  [3:0] r_be;
-    always_ff @(posedge clk)
-        if (b_st == B_IDLE) begin
+    logic [23:0] r_pa;
+    logic [31:0] r_wd;
+    // (not while a posted write of the VGA's memory goes on to B_VGA: it
+    // keeps its request)
+    always_ff @(posedge clk) begin
+        if (b_st == B_IDLE && !(wp_v && r_vmem)) begin
             r_word <= c_word;
             r_we <= c_we;
             r_be <= c_be;
+            r_pa <= pa;
+            r_ram <= c_ram;
+            r_vmem <= c_vmem;
         end
+        if (wp_v)
+            r_wd <= c_wd;
+    end
     wire   c_hit = ctq == r_word[20:11];
     wire [31:0] c_line = {cq3, cq2, cq1, cq0};
 
@@ -318,6 +331,18 @@ module pcat #(
     // (B_CACHE's acknowledge for a hit, B_DONE's: from registers only, for
     // the CPU's guesses)
     assign c_ackg = (b_st == B_CACHE && !c_coll) || b_st == B_DONE;
+    // A memory write is posted: acknowledged in its first clock when the
+    // write queue has room (from registers and the CPU's decode: not its
+    // address); the clock after (wp_v), from the registered request, it
+    // goes into the write queue (RAM), or B_VGA writes it, or nowhere,
+    // while B_IDLE takes the next request (not a read at its line's index:
+    // the cache's line is written the clock after). I/O waits.
+    logic  wp_v;
+    wire   post_ok = b_st == B_IDLE && !dma_inv && !(wp_v && r_vmem) &&
+                     (wp_v ? wq_n < 3'd3 : wq_n != 3'd4);
+    assign c_ackw = post_ok;
+    wire   c_post = post_ok && c_req && c_we && !c_io && !c_inta;
+    wire   wp_go = wp_v && !c_abort;    // (not withdrawn: a failed check)
     logic [31:0] b_rd;                  // a read's answer (I/O, VGA, nothing)
     logic  [2:0] io_t;
     logic  [1:0] lane;                  // the byte cycle's lane (I/O, VGA)
@@ -335,7 +360,6 @@ module pcat #(
     logic        wb_run;
     wire   [1:0] wq_t = wq_h + 2'(wq_n - 3'd1);
     wire         wq_merge = wq_n >= 3'd2 && wq_word[wq_t] == r_word;
-    wire         wq_take = wq_merge || wq_n != 3'd4;
     logic        wq_has;
     always_comb begin
         wq_has = 0;
@@ -348,7 +372,7 @@ module pcat #(
     // that word, fill_i the words come
     logic [20:0] fill_w;
     logic  [1:0] fill_i;
-    wire         wq_wr = b_st == B_CACHE && !c_coll && r_we && wq_take && !b_abort;
+    wire         wq_wr = wp_go && r_ram;
     wire   [1:0] wq_in = wq_merge ? wq_t : 2'(wq_h + 2'(wq_n));
     wire  [31:0] wq_bm = {{8{r_be[3]}}, {8{r_be[2]}}, {8{r_be[1]}}, {8{r_be[0]}}};
     for (genvar e = 0; e < 4; e++) begin : g_wq
@@ -424,16 +448,12 @@ module pcat #(
             // is taken, and it does not wait for the request's address)
             B_IDLE: begin
                 c_rd = {4{pic_vec}};
-                if (c_req && c_inta)
+                if ((c_req && c_inta) || c_post)
                     c_ack = 1;
             end
             B_CACHE: begin
                 c_rd = c_line;
-                if (c_coll)
-                    ;
-                else if (r_we)
-                    c_ack = wq_take;
-                else
+                if (!c_coll)
                     c_ack = c_hit;
             end
             B_FILL: begin
@@ -467,39 +487,32 @@ module pcat #(
                     b_st <= B_IDLE;
             end
             B_IDLE:
-                if (dma_inv) begin
+                if (wp_go && r_vmem)
+                    b_st <= B_VGA;          // (a posted write of the VGA's memory)
+                else if (dma_inv && !wp_v) begin
                     // (a DMA write went to the SDRAM: its line out of the cache)
                     cw_a <= dma_cidx;
                     cw_tag <= TAG_NONE;
                     cw_tag_we <= 1;
                     dma_inv <= 0;
-                end else if (c_req && !c_inta) begin
+                end else if (c_req && !c_inta && !(wp_v && !c_we && c_word[10:0] == r_word[10:0])) begin
                     b_rd <= 32'hffffffff;
                     lane <= first_lane;
                     if (c_io)
                         b_st <= B_IO;
-                    else if ((c_ram || c_rom) && !(c_we && !c_ram))
+                    else if (c_we)
+                        ;                   // (posted: wp_v; or waits for room)
+                    else if (c_ram || c_rom)
                         b_st <= B_CACHE;
                     else if (c_vmem)
                         b_st <= B_VGA;
                     else
-                        b_st <= B_DONE;     // nothing there (or a write of ROM)
+                        b_st <= B_DONE;     // nothing there
                 end
             B_CACHE:
                 if (c_coll)
                     b_st <= B_IDLE;         // (read again: no write this clock)
-                else if (r_we) begin
-                    if (wq_take) begin
-                        if (!wq_merge)
-                            wq_push = 1;
-                        if (c_hit) begin
-                            cw_a <= r_word[10:0];
-                            cw_d <= c_wd;
-                            cw_lane <= r_be;
-                        end
-                        b_st <= B_IDLE;
-                    end
-                end else if (c_hit)
+                else if (c_hit)
                     b_st <= B_IDLE;
                 else
                     b_st <= B_FILL;
@@ -548,22 +561,24 @@ module pcat #(
                 end
             // The VGA's memory: a byte at a time; a write once the VGA's
             // last has gone, a read until the VGA has its data
+            // (from the registered request: a write is posted; it ends
+            // without an acknowledge)
             B_VGA:
-                if (c_we) begin
+                if (r_we) begin
                     if (!vga_wbusy && !wr_strobe) begin
                         cyc_type <= S_MEMW;
-                        cyc_addr <= pa + 24'(lane);
-                        wr_data <= c_wd[8*lane +: 8];
+                        cyc_addr <= r_pa + 24'(lane);
+                        wr_data <= r_wd[8*lane +: 8];
                         wr_cnt <= 1;
-                        nl = next_lane(c_be, lane);
+                        nl = next_lane(r_be, lane);
                         if (nl[2])
                             lane <= nl[1:0];
                         else
-                            b_st <= B_DONE;
+                            b_st <= B_IDLE;
                     end
                 end else if (!cyc_active) begin
                     cyc_type <= S_MEMR;
-                    cyc_addr <= pa + 24'(lane);
+                    cyc_addr <= r_pa + 24'(lane);
                     cyc_active <= 1;
                     io_t <= 3'd1;
                     b_st <= B_VGAW;
@@ -574,7 +589,7 @@ module pcat #(
                 else if (!vga_mem_sel || vga_rdone) begin
                     b_rd[8*lane +: 8] <= vga_mem_sel ? vga_mem_q : 8'hff;
                     cyc_active <= 0;
-                    nl = next_lane(c_be, lane);
+                    nl = next_lane(r_be, lane);
                     if (nl[2]) begin
                         lane <= nl[1:0];
                         b_st <= B_VGA;
@@ -585,6 +600,23 @@ module pcat #(
         endcase
         if (wr_cnt != 0)
             wr_cnt <= wr_cnt - 1'b1;
+
+        // A posted write, the clock after: into the write queue, and the
+        // cache's line if it has the word (its tag read at a clock the
+        // block RAMs were written: the line out, the write being queued)
+        wp_v <= c_post;
+        if (wp_go && r_ram) begin
+            if (!wq_merge)
+                wq_push = 1;
+            cw_a <= r_word[10:0];
+            if (c_coll) begin
+                cw_tag <= TAG_NONE;
+                cw_tag_we <= 1;
+            end else if (c_hit) begin
+                cw_d <= c_wd;
+                cw_lane <= r_be;
+            end
+        end
 
         // DMA (channel 1) in the memory: a transfer's read of the SDRAM (the
         // DMA controller waits while dma_rd_pend, until it has the byte), or
@@ -666,6 +698,7 @@ module pcat #(
         wq_n <= wq_n + 3'(wq_push) - 3'(wq_pop);
 
         if (rst) begin
+            wp_v <= 0;
             b_st <= B_CLR;
             cw_a <= 0;
             cyc_type <= S_PASV;
@@ -1026,7 +1059,7 @@ module pcat #(
         if (b_st == B_CACHE && !c_hit)
             fill_code <= c_code;
         ev = {c_perf[9:3], b_st == B_IO || b_st == B_IOW, b_st == B_VGA || b_st == B_VGAW,
-              b_st == B_CACHE && r_we && !wq_take,
+              b_st == B_IDLE && c_req && c_we && !c_io && wq_n == 3'd4,
               b_st == B_FILL && fill_code, b_st == B_FILL && !fill_code,
               c_perf[2], c_perf[1], c_perf[0], 1'b1};
         for (int i = 0; i < 16; i++)

@@ -56,6 +56,7 @@ module cpu386 #(
     output logic        m_abort,        // the data request of the clock before is withdrawn
     input  wire         m_ack,
     input  wire         m_ackg,         // (a guess, from registers: m_ack likely now)
+    input  wire         m_ackw,         // (and a memory write's: posted, likely now)
     input  wire  [31:0] m_rdata,
 
     input  wire         intr,
@@ -967,7 +968,8 @@ module cpu386 #(
     // memory, a fetch's bytes or a slow condition's second clock)
     // (a data access: when the bus says its acknowledge is likely now, the
     // last dword's; a slow condition: its second clock)
-    wire        take_g = !ve || !((mem_rq && !(m_ackg && !pf_inflight && dlast)) ||
+    wire        take_g = !ve || !((mem_rq && !((m_ackg || (u_mem == MEM_WR && m_ackw)) &&
+                                                   !pf_inflight && dlast)) ||
                                   (slow && !slow_done) || (is_fetch && !fetch_ok));
     // (and the opcode byte a fused end guessed in D takes)
     // (unconditional ends only: the condition guess is not on this path,
