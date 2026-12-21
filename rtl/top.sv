@@ -190,8 +190,9 @@ module top (
     wire       sdram_ready, rom_done, rom_error, card_ok, disk_busy;
 
     // (the logic analyser, LA, for debugging builds: about 850 LUTs, 930
-    // registers and 4 block RAMs)
-    pc_sys #(.STATUS(0), .LA(0), .CLK_HZ(43_875_000), .MEM_HZ(87_750_000)) sys (
+    // registers and 4 block RAMs; the performance counters, PERF, about
+    // 1250 LUTs)
+    pc_sys #(.STATUS(0), .LA(0), .PERF(0), .CLK_HZ(43_875_000), .MEM_HZ(87_750_000)) sys (
         .clk(clk_cpu), .rst(rst), .clk_vid(clk), .clk_mem(clk_mem),
         .sd_cmd(sd_cmd), .sd_a(O_sdram_addr), .sd_ba(O_sdram_ba), .sd_dqm(O_sdram_dqm),
         .sd_dq_out(dq_out), .sd_dq_oe(dq_oe), .sd_q0(dq_q0), .sd_q1(dq_q1),

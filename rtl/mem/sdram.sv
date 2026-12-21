@@ -185,6 +185,9 @@ module sdram #(
     logic        b3_r;                  // ba == 3, a clock late (g_a is held a
                                         // clock before g_req: rtl/mem/sdram_bridge.sv)
     logic        okg_act, okg_rw, okg_pre;  // ok_*[ba], a clock late likewise
+    // (w_pre[ba] < W_WR now, from a clock before: the timer counts down, and
+    // no general access comes the clock after its bank's ACTIVE, chg)
+    logic        wpre_lt;
 
     // SWEEP
     logic  [2:0] s_st, s_i, s_wait;
@@ -242,6 +245,7 @@ module sdram #(
         okg_act <= w_act[ba] <= 3'd1;
         okg_rw <= w_rw[ba] <= 3'd1;
         okg_pre <= w_pre[ba] <= 3'd1;
+        wpre_lt <= w_pre[ba] <= W_WR;
         d_sr <= {d_sr[3:0], 1'b0};
         if (d_req) begin
             d_pend <= 1;
@@ -522,7 +526,7 @@ module sdram #(
                             sd_dq_out <= g_wd;
                             sd_dq_oe <= 1;
                             sd_dqm <= ~g_be;
-                            if (w_pre[ba] < W_WR) begin
+                            if (wpre_lt) begin
                                 w_pre[ba] <= W_WR;
                                 ok_pre[ba] <= 0;
                             end

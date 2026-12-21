@@ -55,6 +55,7 @@ module cpu386 #(
     output wire  [31:0] m_wdata,
     output logic        m_abort,        // the data request of the clock before is withdrawn
     input  wire         m_ack,
+    input  wire         m_ackg,         // (a guess, from registers: m_ack likely now)
     input  wire  [31:0] m_rdata,
 
     input  wire         intr,
@@ -69,7 +70,13 @@ module cpu386 #(
     output wire  [63:0] dbg_sel,
     output wire   [4:0] dbg_mode,       // {cpl, pe, vm, if}
     output logic  [7:0] dbg_vec,
-    output wire         shutdown        // (a clock: a fault while delivering a double fault)
+    output wire         shutdown,       // (a clock: a fault while delivering a double fault)
+    // For the performance counters (rtl/pcat.sv): E empty (a dropped
+    // microinstruction's clock), E waiting for a fetch's bytes, for data;
+    // of those data waits, behind a prefetch and for a write; a data
+    // access's acknowledge, a write's, a prefetch's; a slow condition's
+    // extra clock; a redirect
+    output wire  [9:0]  perf
 );
     // ---------------------------------------------------------------------
     // Microcode ROM and microsequencer
@@ -112,6 +119,7 @@ module cpu386 #(
     logic [31:0] ke;                    // E's constant K, extended in D
     logic        fuse_pe;               // (D's guess that E's end fuses its fetch)
     wire         fuse_d;                // (that guess, below)
+    wire         d_fuseg;               // (and D's end guessed to fuse)
     // A fetch's bytes for the ALU (A = MDR in a fetch): selected in D, at
     // FP as D expects it (fpe), if they are in the queue then (fve); else
     // E selects them, a clock later (fval_r)
@@ -144,7 +152,7 @@ module cpu386 #(
             uwe <= uwd;
             upc <= upcd;
             ke <= kd;
-            fuse_pe <= fuse_d;
+            fuse_pe <= d_fuseg;
             fval_e <= fval_d;
             fpe <= fp_nf;
             fve <= fv_d;
@@ -899,9 +907,56 @@ module cpu386 #(
     // only when it does; not a jump's, from the ALU; a fused fetch's at an
     // unconditional end)
     wire  [3:0] fp_nf = ve && is_fetch ? fp[3:0] + {2'b0, mlast} + 4'd1 :
-                        ve && u_seq == SEQ_END && u_cond == 8'(C_TRUE) && fuse_pe ? fp[3:0] + 4'd1 :
+                        ve && fuse_pe ? fp[3:0] + 4'd1 :
                         fp[3:0];
-    wire  [7:0] modrm_d = d_cap == CAP_LDMODRM ? pq(fp_nf[2:0]) : modrm;
+    // The queue's bytes from fp_nf on, nfb(j): the queue turned by FP (from
+    // registers), then the step E's fetch takes (0, 1, 2 or 4: late, from
+    // its width) chooses, last
+    wire [127:0] pq_two = {pqv, pqv};
+    wire  [63:0] pq_rot = pq_two[8 * fp[2:0] +: 64];
+    wire   [2:0] nf_step = ve && is_fetch ? {1'b0, mlast} + 3'd1 : {2'b00, ve && fuse_pe};
+    function automatic logic [7:0] nfb(input int j);
+        case (nf_step)
+            3'd0:    return pq_rot[8 * (j % 8) +: 8];
+            3'd1:    return pq_rot[8 * ((j + 1) % 8) +: 8];
+            3'd2:    return pq_rot[8 * ((j + 2) % 8) +: 8];
+            default: return pq_rot[8 * ((j + 4) % 8) +: 8];
+        endcase
+    endfunction
+    wire  [7:0] modrm_d = d_cap == CAP_LDMODRM ? nfb(0) : modrm_e;
+    wire  [7:0] sib_d   = d_cap == CAP_LDSIB ? nfb(0) : sib_e;
+    // A conditional jump, call, return or end: guessed by its condition
+    // where D can tell (the decode state as it is now, the first eight
+    // conditions: tools/uasm.py), a jump on CC as taken; others not taken
+    // (a constant overlays the condition: always)
+    logic       d_cg;
+    always_comb
+        case (d_cond[2:0])
+            3'd0: d_cg = 1'b1;                                  // TRUE
+            3'd1: d_cg = 1'b1;                                  // CC
+            3'd2: d_cg = modrm_d[7:6] == 2'd3;                  // MOD3
+            3'd3: d_cg = os32;                                  // OS32
+            3'd4: d_cg = modrm_d[7:6] == 2'd0 && sib_d[2:0] != 3'd5 &&      // MOD0B
+                         !(sib_d[5:3] == 3'd4 && sib_d[7:6] != 2'd0);
+            3'd5: d_cg = modrm_d[7:6] == 2'd3 && !lock;         // MOD3NL
+            3'd6: d_cg = irq_pend;                              // IRQ
+            default: d_cg = zw == 2'd0;                         // W8
+        endcase
+    // (a switch's bits, as E's mwbits, from the decode state in D)
+    logic [5:0] d_mwbits;
+    always_comb
+        case (d_cond[2:0])
+            MW_REG:  d_mwbits = {3'd0, modrm_d[5:3]};
+            MW_EA:   d_mwbits = {as32, modrm_d[7:6], modrm_d[2:0]};
+            MW_SS:   d_mwbits = {4'd0, sib_d[7:6]};
+            MW_REG4: d_mwbits = {1'b0, modrm_d[5:3], 2'b00};
+            MW_WSZ:  d_mwbits = {4'd0, zw};
+            MW_MOD:  d_mwbits = {4'd0, modrm_d[7:6]};
+            MW_RM:   d_mwbits = {3'd0, modrm_d[2:0]};
+            default: d_mwbits = {3'd0, sib_d[5:3] == 3'd4 && sib_d[7:6] != 2'd0,
+                                 sib_d[2:0] == 3'd5 && modrm_d[7:6] == 2'd0 ? 2'd3 : modrm_d[7:6]};
+        endcase
+    wire        d_take = d_bsrc == BS_K || (d_cond[6:3] == 4'd0 && (d_cg ^ d_cond[7]));
     // (the read-ahead: FP for the microinstruction after D's, if D's moves
     // on now, after its own fetch; wrong when D's is dropped, after a
     // redirect: that would put the ALU on this path)
@@ -910,15 +965,23 @@ module cpu386 #(
     wire  [1:0] d_mlast = d_sz == 2'd0 ? 2'd0 : d_sz == 2'd1 ? 2'd1 : 2'd3;
     // (whether D's moves on, guessed without the bus: not while E waits for
     // memory, a fetch's bytes or a slow condition's second clock)
-    wire        take_g = !ve || !(mem_rq || slow || (is_fetch && !fetch_ok));
-    wire  [3:0] fp_p = fp_nf + (take_g && d_fetch ? {2'b0, d_mlast} + 4'd1 : 4'd0);
+    // (a data access: when the bus says its acknowledge is likely now, the
+    // last dword's; a slow condition: its second clock)
+    wire        take_g = !ve || !((mem_rq && !(m_ackg && !pf_inflight && dlast)) ||
+                                  (slow && !slow_done) || (is_fetch && !fetch_ok));
+    // (and the opcode byte a fused end guessed in D takes)
+    // (unconditional ends only: the condition guess is not on this path,
+    // and a conditional end mostly jumps, which does not fuse)
+    assign      d_fuseg = d_seq == SEQ_END && d_always && fuse_d && !irq_pend;
+    wire  [3:0] fp_p = fp_nf + (!take_g ? 4'd0 : d_fetch ? {2'b0, d_mlast} + 4'd1 :
+                                d_fuseg ? 4'd1 : 4'd0);
     // (D's fetch's bytes, at fp_nf)
     wire  [3:0] avail_d = pf_pp[3:0] - fp_nf;
     assign fv_d = avail_d <= 4'd8 && avail_d > {2'b0, d_mlast};
-    wire  [7:0] fb_d = pq(fp_nf[2:0]);
+    wire  [7:0] fb_d = nfb(0);
     genvar gi;
     for (gi = 0; gi < 4; gi++) begin : g_fval_d
-        assign fval_d[8*gi +: 8] = 2'(gi) <= d_mlast ? pq(3'(fp_nf[2:0] + 3'(gi))) :
+        assign fval_d[8*gi +: 8] = 2'(gi) <= d_mlast ? nfb(gi) :
                                    d_mem == MEM_FETCHS ? {8{fb_d[7]}} : 8'h00;
     end
     wire  [3:0] avail_p = pf_pp[3:0] - fp_pr;
@@ -931,15 +994,20 @@ module cpu386 #(
     always_comb begin
         npd = upcd1;
         case (d_seq)
-            SEQ_JMP:  if (d_always) npd = d_addr;
+            SEQ_JMP:  if (d_take) npd = d_addr;
             SEQ_CALL:
-                if (d_always)
+                if (d_take)
                     npd = d_addr;
                 else if (d_cond[6:0] == C_SWEA || (d_eacall && modrm_d[7:6] != 2'd3))
                     npd = d_eafast ? upcd + 12'd2 :
                           d_addr | {6'd0, as32, modrm_d[7:6], modrm_d[2:0]};
-            SEQ_RET:  if (d_always) npd = ustk[0];
-            SEQ_END:  if (d_always) npd = irq_pend ? U_IRQ : fuse_d ? opt_pq[11:0] : U_FETCH;
+            // (the return stack as E's call or return leaves it)
+            SEQ_RET:  if (d_take)
+                          npd = !ve ? ustk[0] :
+                                u_seq == SEQ_CALL ? (ea_call ? upc + 12'd2 : upc1) :
+                                u_seq == SEQ_RET ? ustk[1] : ustk[0];
+            SEQ_MW:   npd = d_addr | {6'd0, d_mwbits};
+            SEQ_END:  if (d_take) npd = irq_pend ? U_IRQ : fuse_d ? opt_pq[11:0] : U_FETCH;
             SEQ_DISP: npd = opt_pq[11:0];
             SEQ_TRET: npd = tret;
             default: ;
@@ -1163,6 +1231,20 @@ module cpu386 #(
     // byte after it, the escape's table for a 0Fh)
     // (and with the queue empty at FP, after a jump: the byte as the
     // prefetch brings its dword)
+    // (the read-ahead in the escape's table when the microinstruction D
+    // takes next is likely the 0Fh escape's: a dispatch to it, by the
+    // entry's flag, in E or guessed in D)
+    // (while D's does not move on: the read for D's again, as it was; on a
+    // redirect, for the microinstruction E goes to instead, at FP as E
+    // leaves it)
+    // (esc_d: the flag D's microinstruction was read for)
+    logic esc_d;
+    wire esc_n = redirect ? (u_seq == SEQ_DISP || u_seq == SEQ_END) && opt_q[14] :
+                 (d_seq == SEQ_DISP || d_fuseg) && opt_pq[14];
+    wire esc_g = !redirect && !take_g ? esc_d : esc_n;
+    always_ff @(posedge clk)
+        if (rst || e_take)
+            esc_d <= !rst && esc_n;
     wire opt_ahead = is_fetch && u_seq != SEQ_DISP;
     wire opt_next = (is_fetch && u_seq == SEQ_DISP && opt_hit && avail > {2'b00, mlast}) ||
                     (u_seq == SEQ_END && u_mem == 3'd0 && fuse_ok && !irq_pend);
@@ -1173,7 +1255,7 @@ module cpu386 #(
                         opt_fill ? m_rdata[8*fp[1:0] +: 8] : fbyte;
     wire       opt_lx = opt_next ? fbyte == 8'h0F && !(u_misc == M_EXT0F) : u_misc == M_EXT0F;
     optab_rom #(.OPTAB(OPTAB)) opt_rom (
-        .clk(clk), .a_a({opt_lx, opt_lb}), .b_a({1'b0, pq(fp_p[2:0])}),
+        .clk(clk), .a_a({opt_lx, opt_lb}), .b_a({esc_g, redirect ? nfb(0) : pq(fp_p[2:0])}),
         .a_q(opt_q), .b_q(opt_pq)
     );
 
@@ -1475,7 +1557,7 @@ module cpu386 #(
     // (simulation: E's microinstructions and the redirects, by sequencing)
     longint st_adv [8], st_red [8], st_redc [8];
     always @(posedge clk)
-        if (!rst) begin
+        if (!rst && !halted) begin
             if (adv) st_adv[u_seq]++;
             if (redirect) begin
                 st_red[u_seq]++;
@@ -1487,14 +1569,38 @@ module cpu386 #(
     longint st_end [4], st_disp [2];
     logic [11:0] guess;
     always @(posedge clk)
-        if (!rst) begin
+        if (!rst && !halted) begin
             if (e_take) guess <= npd;
             if (redirect && u_seq == SEQ_END && u_cond == 8'(C_TRUE))
                 st_end[{fuse_ok, guess == U_FETCH}]++;
             if (redirect && u_seq == SEQ_DISP)
                 st_disp[guess == opt_q[11:0]]++;
         end
+`ifdef PIPE_TRACE
+    int tr_n = 0, tr_k = 0;
+    string tr_ring [8];
+    int tr_w = 0;
+    always @(posedge clk)
+        if (!rst && !halted) begin
+            tr_ring[tr_w % 8] = $sformatf("upc %0d ve %0d upcd %0d npd %0d red %0d adv %0d fp %x fpnf %x fpp %x tg %0d dfe %0d dfu %0d esc %0d pq %03x q %03x pp %x fbyte %02x",
+                         upc, ve, upcd, npd, redirect, adv, fp[3:0], fp_nf, fp_p, take_g, d_fetch, d_fuseg, esc_g,
+                         opt_pq[11:0], opt_q[11:0], pf_pp[3:0], fbyte);
+            tr_w++;
+            if (redirect && upc == `PIPE_TRACE) begin
+                tr_n++;
+                if (tr_n == 300 || tr_n == 301)
+                    for (int i = 7; i >= 0; i--)
+                        $display("tr %s", tr_ring[(tr_w - 1 - i) % 8]);
+            end
+        end
+`endif
+    // (by the redirecting microinstruction's address)
+    int st_at [4096];
+    always @(posedge clk)
+        if (!rst && !halted && redirect) st_at[upc]++;
     final begin
+        for (int i = 0; i < 4096; i++)
+            if (st_at[i] != 0) $display("pipeat: %0d %0d", i, st_at[i]);
         $display("pipe: seq advanced redirected (conditional)");
         $display("pipe: end fused-guessed-fetch %0d fused-guessed-other %0d fetch-guessed-fetch %0d fetch-guessed-other %0d",
                  st_end[2'b11], st_end[2'b10], st_end[2'b01], st_end[2'b00]);
@@ -1503,6 +1609,9 @@ module cpu386 #(
             $display("pipe: %0d %0d %0d %0d", i, st_adv[i], st_red[i], st_redc[i]);
     end
 `endif
+    assign perf = {redirect, slow && ve && !slow_done, pf_ack, d_ack && is_wr, d_ack,
+                   ve && mem_data && is_wr && !adv, ve && mem_data && !adv && pf_inflight,
+                   !ve, ve && is_fetch && !adv, ve && mem_data && !adv};
     wire unused = &{1'b0, ext, ws[8]};
 endmodule
 

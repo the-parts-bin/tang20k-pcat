@@ -12,6 +12,7 @@
 module pc_sys #(
     parameter int CLK_HZ = 43_875_000,  // clk
     parameter bit LA = 1,               // the logic analyser (rtl/pcat.sv)
+    parameter bit PERF = 1,             // the performance counters (rtl/pcat.sv)
     parameter int MEM_HZ = 87_750_000,  // clk_mem
     parameter bit HDMI_AUDIO = 1,
     parameter logic [23:0] FLASH_BASE = 24'h100000,
@@ -349,7 +350,7 @@ module pc_sys #(
 
     wire        c_aud_valid;
     wire [15:0] c_aud_l, c_aud_r;
-    pcat #(.CLK_HZ(CLK_HZ), .LA(LA), .UCODE0(UCODE0), .UCODE1(UCODE1), .OPTAB(OPTAB)) pc (
+    pcat #(.CLK_HZ(CLK_HZ), .LA(LA), .PERF(PERF), .UCODE0(UCODE0), .UCODE1(UCODE1), .OPTAB(OPTAB)) pc (
         .clk(clk), .rst(mrst), .por(rst), .clk_v(clk_vid), .rst_v(mrst_v),
         .mem_req(m_req), .mem_we(m_we), .mem_a(m_a), .mem_be(m_be), .mem_wd(m_wd), .mem_len(m_len),
         .mem_qv(mem_qv && rom_done),

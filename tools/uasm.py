@@ -52,15 +52,19 @@ UDEPTH = 3072
 
 SEQ = {"NEXT": 0, "JMP": 1, "CALL": 2, "RET": 3, "END": 4, "MW": 5, "DISP": 6, "TRET": 7}
 
-COND = ["TRUE", "AZ", "AC", "AS", "CC", "MOD3", "OS32",
+# (the first eight are those D guesses, rtl/cpu386/cpu386.sv: a jump on
+# CC as taken, the others by the decode state as it is in D)
+COND = ["TRUE", "CC", "MOD3", "OS32", "MOD0B", "MOD3NL", "IRQ", "W8",
+        "AZ", "AC", "AS",
         "REP", "CNTZ", "CNT1", "FCF", "FZF", "FAF", "FOF",
-        "PE", "VM", "CPL0", "IOPLOK", "REPSTOP", "IDX4", "BASENONE", "IRQ",
-        "TNIB9", "T99", "W8", "BASESS", "LOCK", "REG0",
+        "PE", "VM", "CPL0", "IOPLOK", "REPSTOP", "IDX4", "BASENONE",
+        "TNIB9", "T99", "BASESS", "LOCK", "REG0",
         "SEGSS", "ALT", "SRBAD", "SRLDBAD", "REGCS", "REGSS",
         "REGCMP", "SHFQUIRK", "LKCMP", "SPSV", "LZ", "T1", "T2", "T3", "T4", "T7", "DPLLTCPL", "DPLLTRPL", "DPLNECPL",
-        "RPLNECPL", "RPLGTCPL", "DPLGTCPL", "REGB0", "T0B", "RPLLTCPL", "DPLGTRPL", "OP0", "TU", "TW", "ADDR20", "W32", "TFT", "NMIP", "FNT", "PG", "REGRC", "MOD3NL", "LKBAD1", "EMTS", "TSMP", "DFLT", "SHUT", "SWEA", "MOD0", "EAM", "MOD0B", "EAMT"]
+        "RPLNECPL", "RPLGTCPL", "DPLGTCPL", "REGB0", "T0B", "RPLLTCPL", "DPLGTRPL", "OP0", "TU", "TW", "ADDR20", "W32", "TFT", "NMIP", "FNT", "PG", "REGRC", "LKBAD1", "EMTS", "TSMP", "DFLT", "SHUT", "SWEA", "MOD0", "EAM", "EAMT"]
 CONDS = {c: i for i, c in enumerate(COND)}
 assert len(COND) <= 128, "too many conditions for the cond field"
+assert len(CONDS) == len(COND), "a condition named twice"
 
 MWSRC = {"REG": 0, "EA": 1, "SS": 2, "REG4": 3, "WSZ": 4, "MOD": 5, "RM": 6, "SIBM": 7}
 
@@ -592,7 +596,9 @@ def main():
     optab = []
     for idx in range(512):
         lab, lock = entries.get(idx, (default, (False, False)))
-        optab.append(labels[lab] | (0x1000 if lock[0] else 0) | (0x2000 if lock[1] else 0))
+        # (bit 14: the 0Fh escape's entry, for D's read-ahead of the table)
+        optab.append(labels[lab] | (0x1000 if lock[0] else 0) | (0x2000 if lock[1] else 0) |
+                     (0x4000 if lab == "esc0f" else 0))
     with open(out / "optab.hex", "w") as f:
         for v in optab:
             f.write(f"{v:04x}\n")

@@ -118,6 +118,7 @@ static void tick() {
     auto *r = top->rootp;
     // Memory answers the request of this clock: a dword, by byte enables
     top->m_ack = 0;
+    top->m_ackg = 0;
     // (a withdrawn request: the one of this clock, if any, is a new one)
     if (top->m_abort)
         wait_cnt = 0;
@@ -128,6 +129,7 @@ static void tick() {
             wait_cnt++;
         else {
             top->m_ack = 1;
+            top->m_ackg = (cycles & 7) != 3;      // (the guess, now and then wrong)
             wait_cnt = 0;
             uint32_t a = top->m_addr, d = 0;
             for (int i = 0; i < 4; i++) {

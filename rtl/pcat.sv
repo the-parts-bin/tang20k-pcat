@@ -44,6 +44,7 @@
 module pcat #(
     parameter int CLK_HZ = 25_200_000,
     parameter bit LA = 1,               // the logic analyser (rtl/la.sv) built in
+    parameter bit PERF = 1,             // the performance counters (2C0-2C7) built in
     parameter string UCODE0 = "ucode0.hex",
     parameter string UCODE1 = "ucode1.hex",
     parameter string OPTAB = "optab.hex"
@@ -149,17 +150,19 @@ module pcat #(
     // CPU
 
     logic        c_req, c_ack, c_io, c_we, c_code, c_inta, c_abort;
+    wire         c_ackg;                // (an acknowledge likely now: a cache hit's clock)
     logic [31:0] c_addr, c_wd, c_rd;    // (c_wd: from a request's second clock)
+    wire   [9:0] c_perf;
     logic  [3:0] c_be;
     logic        intr, cpu_rst;
 
     cpu386 #(.UCODE0(UCODE0), .UCODE1(UCODE1), .OPTAB(OPTAB)) cpu (
         .clk(clk), .rst(rst || cpu_rst),
         .m_req(c_req), .m_we(c_we), .m_io(c_io), .m_code(c_code), .m_inta(c_inta),
-        .m_addr(c_addr), .m_be(c_be), .m_wdata(c_wd), .m_abort(c_abort), .m_ack(c_ack), .m_rdata(c_rd),
+        .m_addr(c_addr), .m_be(c_be), .m_wdata(c_wd), .m_abort(c_abort), .m_ack(c_ack), .m_ackg(c_ackg), .m_rdata(c_rd),
         .intr(intr), .nmi(1'b0), .halted(c_halted), .inst(dbg_inst), .fetch_at(dbg_fetch),
         .dbg_eip(c_eip), .dbg_sel(c_sel), .dbg_mode(c_mode), .dbg_vec(c_vec),
-        .shutdown(c_shutdown)
+        .shutdown(c_shutdown), .perf(c_perf)
     );
     wire  [31:0] c_eip;
     wire  [63:0] c_sel;
@@ -216,6 +219,7 @@ module pcat #(
     wire sel_com1 = port[9:3] == 7'h7f;
     wire sel_link = port[9:3] == 7'h5c;
     wire sel_dbg  = port == 16'h00e9 || port == 16'h0402 || port == 16'h0403;
+    wire sel_perf = port[9:3] == 7'h58;      // 2C0-2C7: the performance counters
 
     // =====================================================================
     // Memory
@@ -311,6 +315,9 @@ module pcat #(
     typedef enum logic [3:0] {B_CLR, B_IDLE, B_CACHE, B_FILL, B_IO, B_IOW, B_VGA, B_VGAW,
                               B_DONE} b_t;
     b_t          b_st;
+    // (B_CACHE's acknowledge for a hit, B_DONE's: from registers only, for
+    // the CPU's guesses)
+    assign c_ackg = (b_st == B_CACHE && !c_coll) || b_st == B_DONE;
     logic [31:0] b_rd;                  // a read's answer (I/O, VGA, nothing)
     logic  [2:0] io_t;
     logic  [1:0] lane;                  // the byte cycle's lane (I/O, VGA)
@@ -997,6 +1004,48 @@ module pcat #(
     );
 
     // =====================================================================
+    // Performance counters (2C0-2C7), 40 bits of clocks: write 2C0 with a
+    // counter's index (80h: all cleared), read its bits 39-8 (units of 256
+    // clocks) at 2C4-2C7. 0 clocks, 1 the
+    // CPU waiting for data, 2 for a fetch's bytes, 3 the CPU's dropped
+    // microinstructions (its pipeline's wrong guesses), 4 cache fills for
+    // data, 5 for code, 6 writes waiting for the write queue, 7 the VGA's
+    // memory cycles, 8 I/O cycles; 9 data waits behind a prefetch, 10
+    // waits for a write, 11 data acknowledges, 12 of writes, 13 prefetches,
+    // 14 slow conditions' clocks, 15 redirects (counts, not clocks, from 11);
+    // none while the CPU is halted (HLT's loop: idle). Without them (PERF =
+    // 0: about 1250 LUTs), the ports read FFh.
+
+    wire   [7:0] perf_q;
+    if (PERF) begin : g_perf
+    logic [39:0] perf_n [16];
+    logic  [3:0] perf_i;
+    logic        fill_code;                 // (the fill under way is a fetch's)
+    always_ff @(posedge clk) begin
+        logic [15:0] ev;
+        if (b_st == B_CACHE && !c_hit)
+            fill_code <= c_code;
+        ev = {c_perf[9:3], b_st == B_IO || b_st == B_IOW, b_st == B_VGA || b_st == B_VGAW,
+              b_st == B_CACHE && r_we && !wq_take,
+              b_st == B_FILL && fill_code, b_st == B_FILL && !fill_code,
+              c_perf[2], c_perf[1], c_perf[0], 1'b1};
+        for (int i = 0; i < 16; i++)
+            if (ev[i] && !c_halted)     // (not while halted: idle)
+                perf_n[i] <= perf_n[i] + 1'b1;
+        if (io_wr1 && sel_perf && port[2:0] == 3'd0) begin
+            perf_i <= wr_data[3:0];
+            if (wr_data[7])
+                for (int i = 0; i < 16; i++)
+                    perf_n[i] <= 0;
+        end
+    end
+    wire [31:0] perf_v = perf_n[perf_i][39:8];
+    assign perf_q = port[2] ? perf_v[8 * port[1:0] +: 8] : {4'h0, perf_i};
+    end else begin : g_no_perf
+        assign perf_q = 8'hff;
+    end
+
+    // =====================================================================
     // A device's read data
 
     always_comb begin
@@ -1015,6 +1064,7 @@ module pcat #(
         else if (sel_sb)   din = sb_q;
         else if (sel_com1) din = com1_q;
         else if (sel_link) din = link_q;
+        else if (sel_perf) din = perf_q;
     end
 
     wire unused = &{1'b0, c_code, timer_out[1], nmi_mask};
