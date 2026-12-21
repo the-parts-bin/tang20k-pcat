@@ -5,16 +5,18 @@
 //            half (the serialisers take both edges); the machine's 25.2 MHz
 //            clock, the VGA's dot clock, is this through a CLKDIV / 5 in
 //            top.sv.
+//   clkoutd3 = clkout / 3 = 42 MHz: through a CLKDIV / 3.5 in top.sv, the
+//            USB host core's 12 MHz
 //
 // 25.2 MHz is 0.1% above the VGA's 25.175 MHz (as CEA-861 allows for
 // 640 x 480): 31.5 kHz lines, 70.1 and 60 Hz frames.
-module pll_video (clkout, lock, clkin);
+module pll_video (clkout, clkoutd3, lock, clkin);
 output clkout;
+output clkoutd3;
 output lock;
 input clkin;
 wire clkoutp_o;
 wire clkoutd_o;
-wire clkoutd3_o;
 wire gw_gnd;
 assign gw_gnd = 1'b0;
 rPLL rpll_inst (
@@ -22,7 +24,7 @@ rPLL rpll_inst (
     .LOCK(lock),
     .CLKOUTP(clkoutp_o),
     .CLKOUTD(clkoutd_o),
-    .CLKOUTD3(clkoutd3_o),
+    .CLKOUTD3(clkoutd3),
     .RESET(gw_gnd),
     .RESET_P(gw_gnd),
     .CLKIN(clkin),

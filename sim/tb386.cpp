@@ -118,6 +118,9 @@ static void tick() {
     auto *r = top->rootp;
     // Memory answers the request of this clock: a dword, by byte enables
     top->m_ack = 0;
+    // (a withdrawn request: the one of this clock, if any, is a new one)
+    if (top->m_abort)
+        wait_cnt = 0;
     if (top->m_req) {
         // (no acknowledge in a request's first clock but an interrupt
         // acknowledge's: the CPU tells a prefetch's from pf_inflight)
@@ -185,7 +188,7 @@ static void tick() {
     top->clk = 0;
     top->eval();
     cycles++;
-    if (r->cpu386__DOT__upc == U_FETCH && upc0 != U_FETCH)
+    if (r->cpu386__DOT__upc == U_FETCH && r->cpu386__DOT__ve && upc0 != U_FETCH)
         insts++;
 }
 

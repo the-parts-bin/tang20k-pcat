@@ -83,6 +83,7 @@ module sdram #(
     input  wire  [11:0] d_info,
     output logic        d_take,
     output logic [31:0] d_q,            // the word at d_a (q: the glyph's, text)
+    input  wire         d_low,          // the display is behind: no general access to bank 3 starts
 
     input  wire         g_req,
     input  wire         g_we,
@@ -498,7 +499,7 @@ module sdram #(
                                         // hit_r is a clock late)
             end else if (more && b3_r) begin
                 // Bank 3: ACTIVE, in the display's window
-                if (win && !open_b[3] && ok_act[3] && !w_rrd && d_st == 2'd0 && !d_pend) begin
+                if (win && !d_low && !open_b[3] && ok_act[3] && !w_rrd && d_st == 2'd0 && !d_pend) begin
                     sd_cmd <= C_ACT;
                     sd_ba <= 2'd3;
                     sd_a <= ra;

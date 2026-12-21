@@ -1,11 +1,10 @@
 // The main PLL for the GW2AR-18 (Tang Nano 20K), written by hand from
 // Gowin's rPLL template (UG286), as m20's pll_main:
 //
-//   clkout  = 27 * 32 / 9 = 96 MHz (VCO 768 MHz, PFD 3 MHz): the SDRAM
-//             controller and the SDRAM's clock pin (rtl/mem/sdram.sv)
-//   clkoutd = clkout / 8 = 12 MHz: the USB host core (usb_hid_host.v), which
-//             needs exactly that, 8 clocks a low-speed bit
-//   clkoutd3 = clkout / 3 = 32 MHz: the machine (rtl/pc_sys.sv)
+//   clkout  = 27 * 13 / 4 = 87.75 MHz (VCO 702 MHz, PFD 6.75 MHz): the
+//             SDRAM controller and the SDRAM's clock pin (rtl/mem/sdram.sv);
+//   clkoutd = clkout / 2 = 43.875 MHz: the machine (rtl/pc_sys.sv)
+//   clkoutd3: unused
 module pll_main (clkout, clkoutd, clkoutd3, lock, clkin);
 output clkout;
 output clkoutd;
@@ -34,9 +33,9 @@ rPLL rpll_inst (
 );
 defparam rpll_inst.FCLKIN = "27";
 defparam rpll_inst.DYN_IDIV_SEL = "false";
-defparam rpll_inst.IDIV_SEL = 8;
+defparam rpll_inst.IDIV_SEL = 3;
 defparam rpll_inst.DYN_FBDIV_SEL = "false";
-defparam rpll_inst.FBDIV_SEL = 31;
+defparam rpll_inst.FBDIV_SEL = 12;
 defparam rpll_inst.DYN_ODIV_SEL = "false";
 defparam rpll_inst.ODIV_SEL = 8;
 defparam rpll_inst.PSDA_SEL = "0000";
@@ -50,7 +49,7 @@ defparam rpll_inst.CLKFB_SEL = "internal";
 defparam rpll_inst.CLKOUT_BYPASS = "false";
 defparam rpll_inst.CLKOUTP_BYPASS = "false";
 defparam rpll_inst.CLKOUTD_BYPASS = "false";
-defparam rpll_inst.DYN_SDIV_SEL = 8;
+defparam rpll_inst.DYN_SDIV_SEL = 2;
 defparam rpll_inst.CLKOUTD_SRC = "CLKOUT";
 defparam rpll_inst.CLKOUTD3_SRC = "CLKOUT";
 defparam rpll_inst.DEVICE = "GW2AR-18C";

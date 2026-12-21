@@ -215,6 +215,7 @@ module vga #(
     output logic        de,             // display enable: the picture, not its border
     output logic [23:0] rgb,
     output logic        fx_under,       // FIXED: a clock of clk_o with no dot (the FIFO empty)
+    output logic        fx_low,         // FIXED: the FIFO under half full (the fetch is behind)
 
     // Test access to video RAM through the CPU port (the CPU idle):
     // test_q is the four planes at test_a one cycle later
@@ -1748,6 +1749,8 @@ module vga #(
         endfunction
         wire [FA:0] fo_n_w = fo_wp - g2b(fo_rg_s2);    // (on clk: an overestimate)
         wire        fo_room = fo_n_w < (FA+1)'(FD - 2);
+        always_ff @(posedge clk_d)
+            fx_low <= fo_n_w < (FA+1)'(FD / 2);
         // (the dot that would be a character clock waits for the fetch)
         wire       last_dot = (!half || hph) && dot == (hicolor ? 4'd3 : dots8 ? 4'd7 : 4'd8);
         assign fx_go = fo_room && !(last_dot && fst != 3'd0);
@@ -1802,6 +1805,7 @@ module vga #(
         end
     end else begin : g_out
         assign fx_under = 0;
+        assign fx_low = 0;
         assign fx_go = 0;
         always_ff @(posedge clk_d) begin
             ce <= dce;

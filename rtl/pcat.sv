@@ -43,6 +43,7 @@
 
 module pcat #(
     parameter int CLK_HZ = 25_200_000,
+    parameter bit LA = 1,               // the logic analyser (rtl/la.sv) built in
     parameter string UCODE0 = "ucode0.hex",
     parameter string UCODE1 = "ucode1.hex",
     parameter string OPTAB = "optab.hex"
@@ -95,6 +96,7 @@ module pcat #(
     output wire  [23:0] vid_rgb,
     output wire   [1:0] vid_pol,
     output wire         vid_under,      // a dot clock with no dot (the VGA's FIFO empty)
+    output wire         vid_low,        // the VGA's FIFO under half full (on clk)
 
     // Disk mailbox, machine side
     input  wire  [27:0] hd_sectors,
@@ -146,15 +148,15 @@ module pcat #(
     // =====================================================================
     // CPU
 
-    logic        c_req, c_ack, c_io, c_we, c_code, c_inta;
-    logic [31:0] c_addr, c_wd, c_rd;
+    logic        c_req, c_ack, c_io, c_we, c_code, c_inta, c_abort;
+    logic [31:0] c_addr, c_wd, c_rd;    // (c_wd: from a request's second clock)
     logic  [3:0] c_be;
     logic        intr, cpu_rst;
 
     cpu386 #(.UCODE0(UCODE0), .UCODE1(UCODE1), .OPTAB(OPTAB)) cpu (
         .clk(clk), .rst(rst || cpu_rst),
         .m_req(c_req), .m_we(c_we), .m_io(c_io), .m_code(c_code), .m_inta(c_inta),
-        .m_addr(c_addr), .m_be(c_be), .m_wdata(c_wd), .m_ack(c_ack), .m_rdata(c_rd),
+        .m_addr(c_addr), .m_be(c_be), .m_wdata(c_wd), .m_abort(c_abort), .m_ack(c_ack), .m_rdata(c_rd),
         .intr(intr), .nmi(1'b0), .halted(c_halted), .inst(dbg_inst), .fetch_at(dbg_fetch),
         .dbg_eip(c_eip), .dbg_sel(c_sel), .dbg_mode(c_mode), .dbg_vec(c_vec),
         .shutdown(c_shutdown)
@@ -339,7 +341,7 @@ module pcat #(
     // that word, fill_i the words come
     logic [20:0] fill_w;
     logic  [1:0] fill_i;
-    wire         wq_wr = b_st == B_CACHE && !c_coll && r_we && wq_take;
+    wire         wq_wr = b_st == B_CACHE && !c_coll && r_we && wq_take && !b_abort;
     wire   [1:0] wq_in = wq_merge ? wq_t : 2'(wq_h + 2'(wq_n));
     wire  [31:0] wq_bm = {{8{r_be[3]}}, {8{r_be[2]}}, {8{r_be[1]}}, {8{r_be[0]}}};
     for (genvar e = 0; e < 4; e++) begin : g_wq
@@ -402,9 +404,14 @@ module pcat #(
     // The IDE data register takes 16 bits at a time (two cycles for 32)
     wire ide_data = c_port == 16'h01f0 && !lane[0] && c_be[lane + 2'd1];
 
+    // (a request the CPU withdraws in its second clock, after B_IDLE took
+    // it: back to B_IDLE, nothing done)
+    wire b_abort = c_abort && b_st != B_IDLE && b_st != B_CLR;
+
     always_comb begin
         c_ack = 0;
         c_rd = b_rd;
+        if (!b_abort)
         case (b_st)
             // (the data whatever the request: only an acknowledged read's
             // is taken, and it does not wait for the request's address)
@@ -440,6 +447,9 @@ module pcat #(
         cw_tag_we <= 0;
         io_rd_end <= 0;
 
+        if (b_abort)
+            b_st <= B_IDLE;
+        else
         case (b_st)
             // (after reset: every tag cleared)
             B_CLR: begin
@@ -862,7 +872,8 @@ module pcat #(
     //          23-0 the data's bits 23-0
     //   3 io   each I/O cycle as it ends, and each change of the lines:
     //          63-48 the port, 47-40 the byte, 39 write, 38 read,
-    //          37-22 IRQ15-0, 21 INTR, 20 INTA, 19 HRQ, 18 HLDA, 17 DACK1,
+    //          37-22 IRQ15-0, 21 INTR, 20 INTA, 19-18 a DMA read, write
+    //          starting (rtl/chipset/at_dma.sv), 17 DACK1,
     //          16 the Sound Blaster's DRQ, 15 A20, 14 the CPU halted, 13 its
     //          bus request, 11-8 the bus's state (b_st), 7-0 the PIC's vector
 
@@ -892,16 +903,24 @@ module pcat #(
     end
     wire [63:0] la_p3 = {la_port, la_byte, la_dir, la_lines_d, pic_vec};
 
-    la #(.N(1024)) logic_analyser (
-        .clk(clk), .rst(por),
-        .p0({c_we, c_io, c_code, c_inta, c_be, c_addr[23:0], c_we ? c_wd : c_rd}),
-        .p1({c_sel[31:16], c_eip, c_mode, 3'd0, c_vec}),
-        .p2({c_vec, c_we, c_io, c_code, c_mode[2], c_be, c_addr[23:0], 24'(c_we ? c_wd : c_rd)}),
-        .p3(la_p3),
-        .s({la_io_ev || la_lines != la_lines_d, c_req && c_ack, dbg_inst, c_req && c_ack}),
-        .cmd_valid(la_cmd_valid), .cmd_byte(la_cmd_byte), .cmd_first(la_cmd_first),
-        .tx_valid(la_tx_valid), .tx_byte(la_tx_byte), .tx_ready(la_tx_ready)
-    );
+    // (without it, LA = 0, its commands go nowhere and nothing answers)
+    generate
+    if (LA) begin : g_la
+        la #(.N(1024)) logic_analyser (
+            .clk(clk), .rst(por),
+            .p0({c_we, c_io, c_code, c_inta, c_be, c_addr[23:0], c_we ? c_wd : c_rd}),
+            .p1({c_sel[31:16], c_eip, c_mode, 3'd0, c_vec}),
+            .p2({c_vec, c_we, c_io, c_code, c_mode[2], c_be, c_addr[23:0], 24'(c_we ? c_wd : c_rd)}),
+            .p3(la_p3),
+            .s({la_io_ev || la_lines != la_lines_d, c_req && c_ack, dbg_inst, c_req && c_ack}),
+            .cmd_valid(la_cmd_valid), .cmd_byte(la_cmd_byte), .cmd_first(la_cmd_first),
+            .tx_valid(la_tx_valid), .tx_byte(la_tx_byte), .tx_ready(la_tx_ready)
+        );
+    end else begin : g_no_la
+        assign la_tx_valid = 0;
+        assign la_tx_byte = 0;
+    end
+    endgenerate
 
     // =====================================================================
     // COM1 and the mouse on it
@@ -957,7 +976,7 @@ module pcat #(
         .sc_go(), .sc_cur(), .sc_cur_line(), .sc_line(), .sc_beats(), .sc_bank(), .sc_start(),
         .sc_wr(1'b0), .sc_a(9'd0), .sc_cur_wr(1'b0), .sc_d(128'd0),
         .ce(), .hs(vid_hs), .vs(vid_vs), .blank(vga_blank), .de(vid_de), .rgb(vid_rgb),
-        .fx_under(vid_under),
+        .fx_under(vid_under), .fx_low(vid_low),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
         .dbg_a(8'd0), .dbg_q()
     );

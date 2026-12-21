@@ -42,7 +42,7 @@ m = re.search(r"Max Frequency Summary:(.*?)No timing paths", t, re.S)
 rows = re.findall(r"\d+\s+(\S+)\s+([\d.]+)\(MHz\)\s+([\d.]+)\(MHz\)", m.group(1)) if m else []
 # (clk, clk_mem and clk_cpu are declared above their real 25.2, 96 and 24
 # MHz in top.sdc, for better placement: they must meet the real frequencies)
-REAL = {"clk": 25.2, "clk_mem": 96.0, "clk_cpu": 32.0}
+REAL = {"clk": 25.2, "clk_mem": 87.75, "clk_cpu": 43.875}
 bad = False
 for name, want, got in rows:
     need = REAL.get(name, float(want))

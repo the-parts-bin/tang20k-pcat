@@ -1,16 +1,9 @@
 // Between the machine (clk) and the SDRAM controller (clk_m, 96 MHz,
 // rtl/mem/sdram.sv).
 //
-// clk_m is three times clk, from the same PLL (rtl/top.sv), and the two
-// cross synchronously, timed (top.sdc: one clock group). But clk's rising
-// edges are clk_m's falling ones (the PLL's divide by 3, CLKOUTD3, measured
-// on the board): a crossing has half a clk_m period. So each signal crosses
-// from a register on one side to a register on the other, nothing between:
-// what clk_m sets that clk's logic looks at is taken into a register of
-// clk's first, and what clk sets, into one of clk_m's. The words (wbuf,
-// disp_q, disp_g; m_da, m_dinfo) are read only once a register so taken
-// says they are there, a clock of the reader's or more after they were
-// written (top.sdc gives those paths two of its clocks).
+// clk_m is twice clk (clk through a CLKDIV, rtl/top.sv: their rising edges
+// together), and the two cross synchronously, timed (top.sdc: one clock
+// group): a path from one to the other has a clk_m period.
 //
 // - The general port, on clk. req with we, a, be, wd and len, held
 //   until ack: the request crosses as a toggle (s_tog), and its fields are
@@ -69,15 +62,13 @@ module sdram_bridge (
     // ---------------------------------------------------------------------
     // The general port
 
-    // On clk: s_i the words passed on; f_nc, f_togc: f_n and f_tog taken;
-    // f_seen, f_togc a clock ago; s_new, the request's first clock (f_nc
-    // is still the last request's then)
-    logic        s_tog = 0, s_busy, s_hold, s_rd, s_new, f_seen = 0, f_togc = 0;
-    logic  [2:0] s_i, f_nc;
-    // On clk_m: s_tc, s_tog taken; s_prev, s_tc a clock ago (g_req rises
-    // the clock after the fields are taken: the controller looks at g_a a
-    // clock ahead); f_n the words arrived; f_tog toggles when a write is done
-    logic        s_tc = 0, s_prev = 0, s_go, f_tog = 0, f_we;
+    // On clk: s_i the words passed on; f_seen, f_tog a clock ago
+    logic        s_tog = 0, s_busy, s_hold, s_rd, f_seen = 0;
+    logic  [2:0] s_i;
+    // On clk_m: s_prev, s_tog a clock ago (g_req rises the clock after the
+    // fields are taken: the controller looks at g_a a clock ahead); f_n the
+    // words arrived; f_tog toggles when a write is done
+    logic        s_prev = 0, s_go, f_tog = 0, f_we;
     logic  [2:0] f_n;
     logic [31:0] wbuf [4];
     logic [20:0] g_a;
@@ -95,20 +86,16 @@ module sdram_bridge (
         ack <= 0;
         qv <= 0;
         s_hold <= 0;
-        s_new <= 0;
-        f_nc <= f_n;
-        f_togc <= f_tog;
-        f_seen <= f_togc;
+        f_seen <= f_tog;
         if (req && !s_busy && !s_hold) begin
             s_tog <= !s_tog;
             s_busy <= 1;
-            s_new <= 1;
             s_rd <= !we;
             s_i <= 0;
         end
-        // (f_n is set to 0 on clk_m a clk_m period and a half after s_tog
-        // changes: f_nc has it a clock later, after s_new)
-        if (s_busy && s_rd && !s_new && s_i != f_nc) begin
+        // (f_n is set to 0 on clk_m before this clock: the toggle is seen
+        // in the first clk_m after the one s_tog changed at)
+        if (s_busy && s_rd && s_i != f_n) begin
             q <= wbuf[s_i[1:0]];
             qv <= 1;
             s_i <= s_i + 1'b1;
@@ -118,7 +105,7 @@ module sdram_bridge (
                 s_hold <= 1;
             end
         end
-        if (s_busy && !s_rd && f_togc != f_seen) begin
+        if (s_busy && !s_rd && f_tog != f_seen) begin
             ack <= 1;
             s_busy <= 0;
             s_hold <= 1;
@@ -131,12 +118,11 @@ module sdram_bridge (
     end
 
     always_ff @(posedge clk_m) begin
-        s_tc <= s_tog;
-        s_prev <= s_tc;
-        s_go <= s_tc != s_prev;
+        s_prev <= s_tog;
+        s_go <= s_tog != s_prev;
         if (s_go)
             m_greq <= 1;
-        if (s_tc != s_prev) begin
+        if (s_tog != s_prev) begin
             f_n <= 0;
             f_we <= we;
             g_a <= a;
@@ -161,10 +147,10 @@ module sdram_bridge (
 
     // ---------------------------------------------------------------------
     // The display's: d_tog toggles with a request (on clk), m_dreq is a clock
-    // of clk_m when d_tc (it, taken) has; v_tog toggles with the word (on
-    // clk_m), disp_valid a clock of clk when v_togc (it, taken) has
+    // of clk_m when it has; v_tog toggles with the word (on clk_m), disp_valid
+    // a clock of clk when it has
 
-    logic d_tog = 0, d_tc = 0, d_prev = 0, v_tog = 0, v_togc = 0, v_seen = 0;
+    logic d_tog = 0, d_prev = 0, v_tog = 0, v_seen = 0;
 
     always_ff @(posedge clk) begin
         if (disp_req) begin
@@ -172,21 +158,19 @@ module sdram_bridge (
             m_da <= disp_a;
             m_dinfo <= disp_info;
         end
-        v_togc <= v_tog;
-        v_seen <= v_togc;
+        v_seen <= v_tog;
     end
-    assign disp_valid = v_togc != v_seen;
+    assign disp_valid = v_tog != v_seen;
 
     always_ff @(posedge clk_m) begin
-        d_tc <= d_tog;
-        d_prev <= d_tc;
+        d_prev <= d_tog;
         if (m_dtake) begin
             disp_q <= m_dq;
             disp_g <= m_q[23:16];
             v_tog <= !v_tog;
         end
     end
-    assign m_dreq = d_tc != d_prev;
+    assign m_dreq = d_tog != d_prev;
 endmodule
 
 `default_nettype wire

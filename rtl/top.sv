@@ -4,12 +4,16 @@
 // Clocks: pll_video makes 126 MHz from the 27 MHz oscillator, the TMDS
 // serialisers' fast clock; clk, 25.2 MHz, is that through a CLKDIV / 5 (the
 // serialisers' parallel clock has to be their fast clock divided): the dot
-// clock, for the VGA's display side and the HDMI output. pll_main makes
-// clk_mem, 96 MHz, the SDRAM controller's (rtl/mem/sdram.sv; and the
-// embedded SDRAM's clock pin's), clk_cpu, a third of it (32 MHz), the
-// machine's, and the USB host core's 12 MHz. The clocks are crossed as if
-// they had no timed relation (rtl/mem/sdram_bridge.sv, rtl/video/vga.sv,
-// rtl/pc_sys.sv).
+// clock, for the VGA's output and the HDMI output. pll_main makes clk_mem,
+// 87.75 MHz, the SDRAM controller's (rtl/mem/sdram.sv; and the embedded
+// SDRAM's clock pin's); clk_cpu, the machine's, is clk_mem through a CLKDIV
+// / 2 (43.875 MHz), its edges on clk_mem's rising ones, as the timing tools
+// know (the m20's way: the PLL's own divide by 3 rises on CLKOUT's falling
+// edges, which they don't). The USB host core's 12 MHz is pll_video's
+// divide by 3 (42 MHz) through a CLKDIV / 3.5. The
+// machine and the SDRAM controller cross synchronously
+// (rtl/mem/sdram_bridge.sv); the dot clock and the USB core's through
+// synchronisers (rtl/video/vga.sv, rtl/pc_sys.sv).
 //
 // Buttons: S1 resets (the SDRAM's contents stay, the ROMs are loaded again).
 //
@@ -68,14 +72,20 @@ module top (
     // ---------------------------------------------------------------------
     // Clocks and reset
 
-    wire clk_tmds, clk, clk_mem, clk_cpu, clk_usb, lock_video, lock_main;
+    wire clk_tmds, clk_v42, clk, clk_mem, clk_cpu, clk_usb, lock_video, lock_main;
 
-    pll_video pll_video_inst (.clkout(clk_tmds), .lock(lock_video), .clkin(ext_clk));
+    pll_video pll_video_inst (.clkout(clk_tmds), .clkoutd3(clk_v42), .lock(lock_video),
+                              .clkin(ext_clk));
+    // (the USB core's 12 MHz: 42 / 3.5)
+    CLKDIV #(.DIV_MODE("3.5"), .GSREN("false")) usb_div (
+        .HCLKIN(clk_v42), .RESETN(1'b1), .CALIB(1'b0), .CLKOUT(clk_usb)
+    );
     CLKDIV #(.DIV_MODE("5"), .GSREN("false")) clk_div (
         .HCLKIN(clk_tmds), .RESETN(1'b1), .CALIB(1'b0), .CLKOUT(clk)
     );
-    pll_main pll_main_inst (.clkout(clk_mem), .clkoutd(clk_usb), .clkoutd3(clk_cpu),
+    pll_main pll_main_inst (.clkout(clk_mem), .clkoutd(clk_cpu), .clkoutd3(),
                              .lock(lock_main), .clkin(ext_clk));
+
 
     // Reset for a few milliseconds after power-up and the button's release
     // (which this debounces too)
@@ -125,7 +135,7 @@ module top (
     always_ff @(posedge clk_usb)
         usb_frame <= usb_sof ? 14'd0 : usb_frame + 1'b1;
 
-    wire         usb_rst_src = rst || !lock_main;
+    wire         usb_rst_src = rst || !lock_video;
     logic  [1:0] usb_rst_s = 0;
     always_ff @(posedge clk_usb or posedge usb_rst_src)
         if (usb_rst_src)
@@ -179,7 +189,9 @@ module top (
     wire [9:0] tmds [2:0];
     wire       sdram_ready, rom_done, rom_error, card_ok, disk_busy;
 
-    pc_sys #(.STATUS(0), .CLK_HZ(32_000_000)) sys (
+    // (the logic analyser, LA, for debugging builds: about 850 LUTs, 930
+    // registers and 4 block RAMs)
+    pc_sys #(.STATUS(0), .LA(0), .CLK_HZ(43_875_000), .MEM_HZ(87_750_000)) sys (
         .clk(clk_cpu), .rst(rst), .clk_vid(clk), .clk_mem(clk_mem),
         .sd_cmd(sd_cmd), .sd_a(O_sdram_addr), .sd_ba(O_sdram_ba), .sd_dqm(O_sdram_dqm),
         .sd_dq_out(dq_out), .sd_dq_oe(dq_oe), .sd_q0(dq_q0), .sd_q1(dq_q1),
@@ -230,7 +242,7 @@ module top (
     always_ff @(posedge clk_cpu) begin
         typ_d <= typ_s2;
         if ((typ_s2[1:0] != 2'd0 && typ_d[1:0] == 2'd0) || (typ_s2[3:2] != 2'd0 && typ_d[3:2] == 2'd0))
-            usb_t <= 25'd32_000_000;   // (a second of clk_cpu)
+            usb_t <= 25'd43_875_000;   // (a second of clk_cpu)
         else if (usb_t != 0)
             usb_t <= usb_t - 1'b1;
     end

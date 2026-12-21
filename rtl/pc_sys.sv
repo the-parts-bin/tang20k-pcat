@@ -10,8 +10,9 @@
 `default_nettype none
 
 module pc_sys #(
-    parameter int CLK_HZ = 32_000_000,  // clk
-    parameter int MEM_HZ = 96_000_000,  // clk_mem
+    parameter int CLK_HZ = 43_875_000,  // clk
+    parameter bit LA = 1,               // the logic analyser (rtl/pcat.sv)
+    parameter int MEM_HZ = 87_750_000,  // clk_mem
     parameter bit HDMI_AUDIO = 1,
     parameter logic [23:0] FLASH_BASE = 24'h100000,
     parameter string UCODE0 = "ucode0.hex",
@@ -134,10 +135,15 @@ module pc_sys #(
         .m_dreq(md_req), .m_da(md_a), .m_dinfo(md_info), .m_dtake(md_take), .m_dq(md_q)
     );
 
+    wire        vid_low;                // (the VGA's FIFO under half full: rtl/mem/sdram.sv)
+    logic       vid_low_m;              // (on clk_mem)
+    always_ff @(posedge clk_mem)
+        vid_low_m <= vid_low;
     wire [11:0] sdram_sweep;
     sdram #(.CLK_HZ(MEM_HZ), .SWEEP(SDRAM_SWEEP)) ram (
         .clk(clk_mem), .rst(rst_m), .ready(m_ready), .sweep(sdram_sweep),
         .d_req(md_req), .d_a(md_a), .d_info(md_info), .d_take(md_take), .d_q(md_q),
+        .d_low(vid_low_m),
         .g_req(mg_req), .g_we(mg_we), .g_a(mg_a), .g_be(mg_be), .g_wd(mg_wd), .g_len(mg_len),
         .g_qv(mg_qv), .g_done(mg_done), .q(mq),
         .sd_cmd(sd_cmd), .sd_a(sd_a), .sd_ba(sd_ba), .sd_dqm(sd_dqm),
@@ -206,7 +212,7 @@ module pc_sys #(
     wire [31:0] dbg_fetch;
     logic       st_tx, st_on;
     logic [26:0] st_t;
-    logic  [7:0] st_div;
+    logic  [9:0] st_div;
     logic  [3:0] st_bit;
     logic  [4:0] st_n;                  // bytes left
     logic  [8:0] st_sh;
@@ -240,7 +246,7 @@ module pc_sys #(
     wire [61:0] he = hist[hist_p + dump_i];
     always_ff @(posedge clk) begin
         st_div <= st_div + 1'b1;
-        if (st_div == 8'(CLK_HZ / 115200 - 1)) begin
+        if (st_div == 10'(CLK_HZ / 115200 - 1)) begin
             st_div <= 0;
             if (st_bit != 0) begin
                 st_tx <= st_sh[0];
@@ -343,7 +349,7 @@ module pc_sys #(
 
     wire        c_aud_valid;
     wire [15:0] c_aud_l, c_aud_r;
-    pcat #(.CLK_HZ(CLK_HZ), .UCODE0(UCODE0), .UCODE1(UCODE1), .OPTAB(OPTAB)) pc (
+    pcat #(.CLK_HZ(CLK_HZ), .LA(LA), .UCODE0(UCODE0), .UCODE1(UCODE1), .OPTAB(OPTAB)) pc (
         .clk(clk), .rst(mrst), .por(rst), .clk_v(clk_vid), .rst_v(mrst_v),
         .mem_req(m_req), .mem_we(m_we), .mem_a(m_a), .mem_be(m_be), .mem_wd(m_wd), .mem_len(m_len),
         .mem_qv(mem_qv && rom_done),
@@ -356,7 +362,7 @@ module pc_sys #(
         .uart_rx(uart_rx), .uart_tx(pc_tx), .link_rate(link_rate),
         .rin_valid(rin_valid), .rin_kbd(rin_kbd), .rin_rpt(rin_rpt),
         .vid_hs(vid_hs), .vid_vs(vid_vs), .vid_blank(vid_blank), .vid_rgb(vid_rgb),
-        .vid_pol(vid_pol), .vid_under(vid_under),
+        .vid_pol(vid_pol), .vid_under(vid_under), .vid_low(vid_low),
         .hd_sectors(hd_sectors),
         .m_blk_req(b_req), .m_blk_write(b_write), .m_blk_count(b_count), .m_blk_lba(b_lba),
         .m_blk_done(b_done), .m_blk_err(b_err), .m_blk_idle(b_idle),

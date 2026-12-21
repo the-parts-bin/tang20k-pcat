@@ -29,7 +29,7 @@ SFLAGS := $(VFLAGS) -Wno-PINCONNECTEMPTY -Wno-PINMISSING -Wno-UNDRIVEN -Wno-TIME
           -Wno-IMPORTSTAR -Wno-INITIALDLY -Wno-ASCRANGE -Wno-LATCH -Wno-COMBDLY -Wno-WIDTH \
           -Wno-CASEOVERLAP
 KFSRC  := $(foreach c,KF8253,$(filter-out %_inst.sv,$(wildcard $(KF)/$(c)/HDL/*.sv)))
-RTL    := $(ROOT)/rtl/cpu386/cpu386.sv $(wildcard $(ROOT)/rtl/chipset/*.sv) \
+RTL    := $(ROOT)/rtl/cpu386/cpu386.sv $(ROOT)/rtl/cpu386/optab_rom.sv $(wildcard $(ROOT)/rtl/chipset/*.sv) \
           $(ROOT)/rtl/serial/serial_link.sv $(KFSRC) $(wildcard $(CACHE)/jtopl/hdl/*.v) \
           $(ROOT)/rtl/video/vga.sv $(ROOT)/rtl/mem/sdram.sv $(ROOT)/rtl/mem/sdram_bridge.sv $(ROOT)/rtl/rom_loader.sv \
           $(ROOT)/rtl/storage/sd_card.sv $(ROOT)/rtl/storage/ata_disk.sv \
@@ -71,12 +71,12 @@ $(GEN)/ucode0.hex $(GEN)/ucode.svh $(GEN)/ucode_labels.h: $(UCODE) $(ROOT)/tools
 ucode: $(GEN)/ucode0.hex
 $(GEN)/ucode1.hex $(GEN)/optab.hex: $(GEN)/ucode0.hex
 
-obj/Vcpu386: $(ROOT)/rtl/cpu386/cpu386.sv tb386.cpp $(GEN)/ucode.svh $(GEN)/ucode_labels.h
+obj/Vcpu386: $(ROOT)/rtl/cpu386/cpu386.sv $(ROOT)/rtl/cpu386/optab_rom.sv tb386.cpp $(GEN)/ucode.svh $(GEN)/ucode_labels.h
 	mkdir -p obj
 	$(VERILATOR) $(VFLAGS) -I$(GEN) -CFLAGS -I$(abspath $(GEN)) \
 	  -GUCODE0='"$(abspath $(GEN))/ucode0.hex"' -GUCODE1='"$(abspath $(GEN))/ucode1.hex"' \
 	  -GOPTAB='"$(abspath $(GEN))/optab.hex"' \
-	  --top-module cpu386 -Mdir obj $< tb386.cpp -o Vcpu386
+	  --top-module cpu386 -Mdir obj $< $(ROOT)/rtl/cpu386/optab_rom.sv tb386.cpp -o Vcpu386
 
 out/sst/%.t386: $(SST)/%.MOO.gz moo.py
 	@mkdir -p out/sst

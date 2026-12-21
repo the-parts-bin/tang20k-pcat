@@ -55,7 +55,7 @@
 #include "Vpc_sys___024root.h"
 #include "verilated.h"
 
-static const double CLK_HZ = 32e6;      // clk, the machine's
+static const double CLK_HZ = 43.875e6;  // clk, the machine's
 static const double VID_HZ = 25.2e6;    // clk_vid, the dot clock
 static uint64_t now;        // clocks (clk)
 static uint64_t vnow;       // clk_vid's
@@ -641,10 +641,10 @@ struct Keyboard {
 	}
 };
 
-// clk_mem (96 MHz: three a clk, as on the board, from the same PLL: clk's
-// rising edges are every third falling edge of clk_mem, as the PLL's divide
-// by 3 makes them, evaluated with it) alongside clk: mem_n counts its half
-// clocks (rising edges even; clk's rising edge at mem_n = 6 * now + 1). The IDDRs: their
+// clk_mem (96 MHz: two a clk, as on the board, clk through a CLKDIV of it:
+// every other rising edge is clk's, evaluated with it) alongside clk: mem_n
+// counts its half clocks (rising edges even; clk's rising edge at mem_n =
+// 4 * now). The IDDRs: their
 // falling edge sample of DQ (the controller's, H = 7) comes on sd_q1 after
 // the next rising edge (sd_q0, the rising edge's before it, is garbage
 // here, so that a wrong H shows).
@@ -688,14 +688,9 @@ static void mem_edge(Vpc_sys *d, Sdram &sdram, bool with_clk)
 	} else {
 		// (no logic on clk_mem's falling edge: it is set without an
 		// evaluation, Verilator's record of the clock with it, so
-		// that the next rising edge is seen as one; clk's rising edge
-		// with it)
+		// that the next rising edge is seen as one)
 		d->clk_mem = 0;
 		d->rootp->__Vtrigprevexpr___TOP__clk_mem__0 = 0;
-		if (with_clk) {
-			d->clk = 1;
-			d->eval();
-		}
 	}
 	mem_n++;
 }
@@ -878,9 +873,9 @@ int main(int argc, char **argv)
 			kbd.unpulse(d);
 		else
 			kbd.step(d);
-		mem_until(d, sdram, 6 * now + 1);
+		mem_until(d, sdram, 4 * now);
 		vid_until(d, mon, hdmi, (double)now * PS_CLK);
-		mem_edge(d, sdram, true);           // (clk's rising edge with clk_mem's falling one)
+		mem_edge(d, sdram, true);           // (clk's rising edge with clk_mem's)
 		// (the models see what the rising edge left on the pins)
 		flash.step(d);
 		card.step(d);
@@ -960,7 +955,7 @@ int main(int argc, char **argv)
 				       c->pc_sys__DOT__pc__DOT__cpu__DOT__avail,
 				       c->pc_sys__DOT__pc__DOT__cpu__DOT__fp, c->pc_sys__DOT__pc__DOT__cpu__DOT__opt_a,
 				       c->pc_sys__DOT__pc__DOT__cpu__DOT__opt_v,
-				       c->pc_sys__DOT__pc__DOT__cpu__DOT__pq[c->pc_sys__DOT__pc__DOT__cpu__DOT__fp & 7],
+				       (unsigned)(c->pc_sys__DOT__pc__DOT__cpu__DOT__pqv >> (8 * (c->pc_sys__DOT__pc__DOT__cpu__DOT__fp & 7))) & 0xff,
 				       c->pc_sys__DOT__pc__DOT__c_req, c->pc_sys__DOT__pc__DOT__c_ack,
 				       c->pc_sys__DOT__pc__DOT__c_code, c->pc_sys__DOT__pc__DOT__c_we,
 				       c->pc_sys__DOT__pc__DOT__c_addr & 0xffffff);
@@ -1027,7 +1022,7 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		mem_until(d, sdram, 6 * now + 4);
+		mem_until(d, sdram, 4 * now + 2);
 		vid_until(d, mon, hdmi, ((double)now + 0.5) * PS_CLK);
 		d->clk = 0;
 		d->eval();
