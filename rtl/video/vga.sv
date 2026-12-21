@@ -3,20 +3,23 @@
 // the ET4000 and S3 extensions described here are kept but not built.
 //
 // FIXED: the card as this board runs it.
-// - One dot clock, clk itself (25.2 MHz), whatever the miscellaneous output
+// - One dot clock, 25.2 MHz (clk_o), whatever the miscellaneous output
 //   register selects, and characters of 8 dots whatever the sequencer says:
 //   the 720-dot text modes come out 640 dots wide at the same line and
 //   frame rates, so the picture can go to an HDMI monitor as it is.
+// - The display pipeline (sequencer, CRTC, fetch, attribute controller)
+//   runs on clk_d = clk, the CPU's side's clock, a dot whenever the output
+//   FIFO has room (and the next character's fetch is done): the FIFO's dots
+//   go out on clk_o, through the DAC, one a clock ("Output" below).
 // - Video memory is outside, a 32-bit word per address (a byte a plane) in
 //   SDRAM (rtl/mem/sdram.sv): the display's fetch on xm_disp_*, a word a
-//   character, back within five clocks; the CPU's reads and writes one at a
-//   time on xm_*. A CPU read takes one or two of those (mem_rdone when its
+//   character, as soon as it can be had; the CPU's reads and writes one at
+//   a time on xm_*. A CPU read takes one or two of those (mem_rdone when its
 //   data is there), a write is on its way while mem_wbusy.
 // - The text modes' glyphs, which the VGA reads from plane 2 with a second
-//   fetch a character, come from two 8K block RAMs instead: copies of the
-//   two fonts the sequencer's character map select names, written along
-//   with every CPU write of plane 2 and filled again from video memory when
-//   the selection changes.
+//   fetch a character, the outside memory reads itself as part of the
+//   display's fetch (from the character code and attribute it has just
+//   read: xm_disp_info tells it the fonts and the row).
 //
 // IBM EGA, and with VGA = 1 the IBM VGA (docs/M3.md), structured after the
 // EGA's chips: sequencer, CRTC, graphics controller (two chips on the card,
@@ -108,8 +111,10 @@ module vga #(
 ) (
     input  wire         clk,            // the CPU's side (registers, memory)
     input  wire         rst,
-    input  wire         clk_d,          // FIXED: the display's (the dot clock): its
-    input  wire         rst_d,          // registers are read there as they stand
+    input  wire         clk_d,          // the display pipeline's (FIXED: clk itself, the
+    input  wire         rst_d,          // dots paced by the output FIFO below)
+    input  wire         clk_o,          // FIXED: the output's, the dot clock (25.2 MHz):
+    input  wire         rst_o,          // the FIFO's dots go out there, one a clock
     input  wire         dce14,          // EGA: 14.31818 MHz dot clock enable
     input  wire         dce16,          // EGA: 16.257 MHz
     input  wire         dce25,          // VGA: 25.175 MHz
@@ -153,8 +158,10 @@ module vga #(
     input  wire  [31:0] xm_q,
     output wire         xm_disp_req,
     output wire  [15:0] xm_disp_a,
+    output wire  [11:0] xm_disp_info,   // {text, font A, font B, row}: the glyph's too
     input  wire         xm_disp_valid,
     input  wire  [31:0] xm_disp_q,
+    input  wire   [7:0] xm_disp_g,      // text: the glyph's row
     // The sync polarities the software set (miscellaneous output bits 7-6:
     // vertical, horizontal; 1 negative); hs and vs are positive pulses
     output wire   [1:0] sync_pol,
@@ -207,6 +214,7 @@ module vga #(
     output logic        blank,
     output logic        de,             // display enable: the picture, not its border
     output logic [23:0] rgb,
+    output logic        fx_under,       // FIXED: a clock of clk_o with no dot (the FIFO empty)
 
     // Test access to video RAM through the CPU port (the CPU idle):
     // test_q is the four planes at test_a one cycle later
@@ -914,13 +922,14 @@ module vga #(
     end
 
     logic dce;
+    logic fx_go;                        // FIXED: a dot now (below)
     always_comb
         if (ET4000)
             dce = et_dce;
         else if (S3)
             dce = s3_dce;
         else if (FIXED)
-            dce = 1;
+            dce = fx_go;
         else if (VGA)
             dce = misc[3:2] == 2'b01 ? dce28 : dce25;
         else
@@ -1254,13 +1263,14 @@ module vga #(
     logic [4:0]  f_rs;
     wire  [2:0]  font_a = {VGA && seq[3][5], seq[3][3:2]};
     wire  [2:0]  font_b = {VGA && seq[3][4], seq[3][1:0]};
-    // FIXED: the two fonts' copies (g_fixed, below): font_b's and font_a's
-    // glyph rows, a clock after their address {character, row}
-    logic [7:0]  fc0_q, fc1_q;
-    logic        fc_sel;                // this character's is font_a's
-    wire  [12:0] fc_ra = {xm_disp_q[7:0], fetch_rs};
-    assign xm_disp_req = FIXED && fst == 3'd1;
+    // FIXED: the outside memory reads the glyph's row itself in text modes
+    // (from the character and attribute it has just read: rtl/mem/sdram.sv)
+    // (only characters shown, and the one after them, which pel panning
+    // can show part of: the border and the blanking need no fetch)
+    wire   fx_fetch = cf[0].de || cf[1].de;
+    assign xm_disp_req = FIXED && fst == 3'd1 && fx_fetch;
     assign xm_disp_a = 16'(fetch_a);
+    assign xm_disp_info = {!ac_mode[0], font_a, font_b, fetch_rs};
 
     always_ff @(posedge clk_d) begin
         if (rst_d)
@@ -1274,16 +1284,14 @@ module vga #(
                     // (blanked: the cursor's row instead)
                     disp_a <= VA'({hc_line_a, 2'b00} + {hc_pend == 2'd1, 1'b0});
                     fst <= 6;
-                end else begin
+                end else if (FIXED && !fx_fetch)
+                    fst <= 0;
+                else begin
                     disp_a <= fetch_a;
                     fst <= 2;
                 end
             3'd6:
-                if (FIXED) begin
-                    f_glyph <= fc_sel ? fc1_q : fc0_q;
-                    fst <= 0;
-                end else
-                    fst <= 7;
+                fst <= 7;
             3'd7: begin
                 if (hc_pend == 2'd2)
                     hc_buf[63:0] <= disp_q64;
@@ -1295,12 +1303,11 @@ module vga #(
                 if (!FIXED)
                     fst <= 3;
                 else if (xm_disp_valid) begin
-                    // The word is there now, and for this clock only: the
-                    // planes, and the glyph's address to the fonts' copies
+                    // The planes and (text) the glyph's row
                     f_planes <= xm_disp_q;
+                    f_glyph <= xm_disp_g;
                     f_rs <= fetch_rs;
-                    fc_sel <= xm_disp_q[11] && font_a != font_b;
-                    fst <= 6;
+                    fst <= 0;
                 end
             3'd3: begin
                 logic [2:0] font;
@@ -1350,23 +1357,16 @@ module vga #(
     end
 
     // ---------------------------------------------------------------------
-    // FIXED: the CPU's side of the outside memory, and the fonts' copies.
+    // FIXED: the CPU's side of the outside memory.
     //
     // One access at a time on xm_*, in this order of preference: a write
     // (mem_wr's, taken when it comes with its address, planes and data as
     // the graphics controller makes them then), a read's one or two words
     // (the data's address, then the latches' if it is another: VGA odd/even
-    // and chain 4), the fonts' filling.
-    //
-    // The fonts: copy 0 holds the 8K of plane 2 that font_b (the character
-    // map select's primary) names, copy 1 font_a's. A write of plane 2
-    // into either's 8K goes to the copy too, when the memory acknowledges
-    // it (so that it and the filling's reads keep the memory's order). A
-    // copy whose font is not the one selected any more (or after reset) is
-    // filled again: 8192 reads, a few milliseconds.
+    // and chain 4).
     generate
     if (FIXED) begin : g_fixed
-        localparam logic [1:0] OP_W = 0, OP_RD = 1, OP_RL = 2, OP_F = 3;
+        localparam logic [1:0] OP_W = 0, OP_RD = 1, OP_RL = 2;
         // The CPU's writes, done (planes, masks) and queued, four: the CPU
         // goes on while the memory takes them; reads wait for the queue
         // (each entry its own registers with plain enables)
@@ -1390,31 +1390,6 @@ module vga #(
         logic [15:0] r_a, r_la;
         logic  [1:0] op;
         logic        rd_lvl_x;
-
-        (* ram_style = "block" *) logic [7:0] fc0 [0:8191];
-        (* ram_style = "block" *) logic [7:0] fc1 [0:8191];
-        // The 8K a font is in: {font[1:0], font[2]} x 8K
-        wire   [2:0] want0 = {font_b[1:0], font_b[2]};
-        wire   [2:0] want1 = {font_a[1:0], font_a[2]};
-        logic  [2:0] fc_slot0, fc_slot1;
-        logic        fc_ok0, fc_ok1;    // filled
-        logic        f_run, f_which;    // filling, which copy
-        logic [13:0] f_cnt;
-        logic        fc0_we, fc1_we;
-        logic [12:0] fc_wa;
-        logic  [7:0] fc_wd;
-
-        // (written on clk, the CPU's side; read on clk_d, the display's)
-        always_ff @(posedge clk)
-            if (fc0_we)
-                fc0[fc_wa] <= fc_wd;
-        always_ff @(posedge clk_d)
-            fc0_q <= fc0[fc_ra];
-        always_ff @(posedge clk)
-            if (fc1_we)
-                fc1[fc_wa] <= fc_wd;
-        always_ff @(posedge clk_d)
-            fc1_q <= fc1[fc_ra];
 
         function automatic logic [7:0] rd_byte(logic [31:0] w, logic [1:0] ra);
             logic [1:0] plane;
@@ -1443,8 +1418,6 @@ module vga #(
         always_ff @(posedge clk) begin
             logic wf_pop;
             rd_lvl_x <= mem_rd && mem_sel;
-            fc0_we <= 0;
-            fc1_we <= 0;
 
             // The CPU's requests (writes: the queue above)
             wf_pop = 0;
@@ -1456,29 +1429,6 @@ module vga #(
             end
             if (!mem_rd)
                 mem_rdone <= 0;
-
-            // A font's copy to fill
-            if (!f_run) begin
-                if (!fc_ok0 || fc_slot0 != want0) begin
-                    f_run <= 1;
-                    f_which <= 0;
-                    f_cnt <= 0;
-                    fc_slot0 <= want0;
-                    fc_ok0 <= 0;
-                end else if (!fc_ok1 || fc_slot1 != want1) begin
-                    f_run <= 1;
-                    f_which <= 1;
-                    f_cnt <= 0;
-                    fc_slot1 <= want1;
-                    fc_ok1 <= 0;
-                end
-            end else if (f_cnt[13]) begin
-                f_run <= 0;
-                if (f_which)
-                    fc_ok1 <= 1;
-                else
-                    fc_ok0 <= 1;
-            end
 
             // The memory
             if (!xm_req) begin
@@ -1495,11 +1445,6 @@ module vga #(
                     xm_a <= r_st == 3'd1 ? r_a : r_la;
                     op <= r_st == 3'd1 ? OP_RD : OP_RL;
                     r_st <= r_st + 1'b1;
-                end else if (f_run && !f_cnt[13]) begin
-                    xm_req <= 1;
-                    xm_we <= 0;
-                    xm_a <= {f_which ? fc_slot1 : fc_slot0, f_cnt[12:0]};
-                    op <= OP_F;
                 end
             end else if (xm_ack) begin
                 xm_req <= 0;
@@ -1507,10 +1452,6 @@ module vga #(
                 OP_W: begin
                     wf_pop = 1;
                     wf_h <= wf_h + 1'b1;
-                    fc_wa <= xm_a[12:0];
-                    fc_wd <= xm_wd[23:16];
-                    fc0_we <= xm_be[2] && xm_a[15:13] == fc_slot0;
-                    fc1_we <= xm_be[2] && xm_a[15:13] == fc_slot1;
                 end
                 OP_RD: begin
                     if (!read_mode)
@@ -1525,20 +1466,13 @@ module vga #(
                     end else
                         r_st <= 3'd3;
                 end
-                OP_RL: begin
+                default: begin                  // OP_RL
                     for (int p = 0; p < 4; p++)
                         latch[p] <= xm_q[p*8 +: 8];
                     if (read_mode)
                         mem_rdata <= ~rd_diff(xm_q);
                     r_st <= 0;
                     mem_rdone <= mem_rd;
-                end
-                default: begin
-                    fc_wa <= f_cnt[12:0];
-                    fc_wd <= xm_q[23:16];
-                    fc0_we <= !f_which;
-                    fc1_we <= f_which;
-                    f_cnt <= f_cnt + 1'b1;
                 end
                 endcase
             end
@@ -1551,11 +1485,6 @@ module vga #(
                 mem_rdone <= 0;
                 xm_req <= 0;
                 xm_we <= 0;
-                f_run <= 0;
-                fc_ok0 <= 0;
-                fc_ok1 <= 0;
-                fc_slot0 <= 0;
-                fc_slot1 <= 0;
             end
         end
     end else begin : g_no_fixed
@@ -1564,8 +1493,6 @@ module vga #(
         assign xm_a = 0;
         assign xm_be = 0;
         assign xm_wd = 0;
-        assign fc0_q = 0;
-        assign fc1_q = 0;
     end
     endgenerate
 
@@ -1794,36 +1721,120 @@ module vga #(
             hc_dot = !aw[~i[3:0]] ? (xw[~i[3:0]] ? 2'd2 : 2'd1) : xw[~i[3:0]] ? 2'd3 : 2'd0;
     end
 
-    always_ff @(posedge clk_d) begin
-        ce <= dce;
-        if (dce) begin
-            logic [23:0] c;
-            hs <= hsync;
-            // Interlaced: the vsync ending field 0 (field 1 next) half a line late
-            vs <= ilace && !field ? vs_mid : vsync;
-            blank <= of.blank;
-            de <= of.de;
-            if (hicolor && of.de)
-                c = hc_rgb({s_dots[{dot[1:0], 1'b1}], s_dots[{dot[1:0], 1'b0}]}, hc_g6);
-            else if (VGA)
-                c = dac_rgb(dac[cidx & dac_mask]);
-            else
-                c = to_rgb(c6, misc[7]);
-            case (hc_dot)
-            2'd1: c = hc_bg_rgb;
-            2'd2: c = hc_fg_rgb;
-            2'd3: c = ~c;
-            default: ;
-            endcase
-            rgb <= of.blank || screen_off ? 24'd0 : c;
-            // (S3: the cursor)
-            px <= of.de ? px + 1'b1 : 11'd0;
-            if (!of.de) begin
-                hc_cur <= hc_buf;
-                hc_cur_vis <= hc_buf_vis;
+    generate
+    if (FIXED) begin : g_out_fifo
+        // FIXED: the output FIFO. The pipeline above runs on clk_d (clk), a dot
+        // whenever fx_go: the FIFO has room, and at a character's end its
+        // successor's fetch is done (the fetch takes as long as it takes:
+        // the FIFO covers it). Each dot goes in as it would have gone out:
+        // its DAC index (masked), black, blank, display enable, the syncs.
+        // On clk_o, a dot a clock comes out, through the DAC; it starts once
+        // the FIFO is half full, after which it is never empty (the pipeline
+        // makes dots faster than 25.2 MHz on average). The syncs travel with
+        // the dots, so the raster's timing is the pipeline's, as it was. The
+        // picture is the FIFO's depth (64 dots, about 2.5 us) behind what the
+        // pipeline and the status registers see.
+        localparam int FD = 64, FA = 6;
+        (* syn_ramstyle = "distributed_ram" *) logic [12:0] fo_mem [FD];
+        logic [FA:0] fo_wp, fo_rp;      // binary, one bit more than the index
+        logic [FA:0] fo_wg, fo_rg;      // gray copies, crossing
+        logic [FA:0] fo_rg_s1, fo_rg_s2, fo_wg_s1, fo_wg_s2;
+        function automatic logic [FA:0] g2b(logic [FA:0] g);
+            logic [FA:0] b;
+            b[FA] = g[FA];
+            for (int i = FA - 1; i >= 0; i--)
+                b[i] = b[i + 1] ^ g[i];
+            return b;
+        endfunction
+        wire [FA:0] fo_n_w = fo_wp - g2b(fo_rg_s2);    // (on clk: an overestimate)
+        wire        fo_room = fo_n_w < (FA+1)'(FD - 2);
+        // (the dot that would be a character clock waits for the fetch)
+        wire       last_dot = (!half || hph) && dot == (hicolor ? 4'd3 : dots8 ? 4'd7 : 4'd8);
+        assign fx_go = fo_room && !(last_dot && fst != 3'd0);
+        always_ff @(posedge clk_d) begin
+            ce <= dce;
+            if (dce) begin
+                fo_mem[fo_wp[FA-1:0]] <= {of.blank || screen_off, of.blank, of.de, hsync, vsync,
+                                       cidx & dac_mask};
+                fo_wp <= fo_wp + 1'b1;
+            end
+            fo_wg <= fo_wp ^ (fo_wp >> 1);
+            fo_rg_s1 <= fo_rg;
+            fo_rg_s2 <= fo_rg_s1;
+            if (rst_d) begin
+                fo_wp <= 0;
+                fo_wg <= 0;
+            end
+        end
+
+        logic        fo_run;
+        logic [12:0] fo_q;
+        logic        fo_v;
+        wire  [FA:0] fo_n_r = g2b(fo_wg_s2) - fo_rp;   // (on clk_o: an underestimate)
+        always_ff @(posedge clk_o) begin
+            fo_wg_s1 <= fo_wg;
+            fo_wg_s2 <= fo_wg_s1;
+            fo_v <= 0;
+            if (fo_n_r >= (FA+1)'(FD / 2))
+                fo_run <= 1;
+            if (fo_run && fo_n_r != 0) begin
+                fo_q <= fo_mem[fo_rp[FA-1:0]];
+                fo_v <= 1;
+                fo_rp <= fo_rp + 1'b1;
+            end
+            fo_rg <= fo_rp ^ (fo_rp >> 1);
+            // The DAC, and the dot out
+            if (fo_v) begin
+                hs <= fo_q[9];
+                vs <= fo_q[8];
+                blank <= fo_q[11];
+                de <= fo_q[10];
+                rgb <= fo_q[12] ? 24'd0 : dac_rgb(dac[fo_q[7:0]]);
+            end
+            fx_under <= fo_run && fo_n_r == 0;
+            if (rst_o) begin
+                fo_run <= 0;
+                fo_rp <= 0;
+                fo_rg <= 0;
+                fo_v <= 0;
+                fx_under <= 0;
+            end
+        end
+    end else begin : g_out
+        assign fx_under = 0;
+        assign fx_go = 0;
+        always_ff @(posedge clk_d) begin
+            ce <= dce;
+            if (dce) begin
+                logic [23:0] c;
+                hs <= hsync;
+                // Interlaced: the vsync ending field 0 (field 1 next) half a line late
+                vs <= ilace && !field ? vs_mid : vsync;
+                blank <= of.blank;
+                de <= of.de;
+                if (hicolor && of.de)
+                    c = hc_rgb({s_dots[{dot[1:0], 1'b1}], s_dots[{dot[1:0], 1'b0}]}, hc_g6);
+                else if (VGA)
+                    c = dac_rgb(dac[cidx & dac_mask]);
+                else
+                    c = to_rgb(c6, misc[7]);
+                case (hc_dot)
+                2'd1: c = hc_bg_rgb;
+                2'd2: c = hc_fg_rgb;
+                2'd3: c = ~c;
+                default: ;
+                endcase
+                rgb <= of.blank || screen_off ? 24'd0 : c;
+                // (S3: the cursor)
+                px <= of.de ? px + 1'b1 : 11'd0;
+                if (!of.de) begin
+                    hc_cur <= hc_buf;
+                    hc_cur_vis <= hc_buf_vis;
+                end
             end
         end
     end
+    endgenerate
 
     assign irq = vint;                  // (on clk_d)
 

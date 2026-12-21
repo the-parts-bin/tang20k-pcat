@@ -20,11 +20,14 @@
 // One command is decided each clock (it is on the pins the clock after).
 // Two ports:
 //
-// - The display's: the VGA fetches one word a character (8 dots of 25.2
-//   MHz: 30 or 31 clocks here; or 16 dots). d_req (a clock, with d_a) asks
-//   for it, d_take comes when the word is on q. It goes first: ACTIVE at
-//   once (bank 3 is closed then), READ two clocks later, PRECHARGE when
-//   tRAS lets it; d_take 2 + H / 2 + 1 clocks after the READ.
+// - The display's: the VGA fetches one word a character (on average every
+//   30 clocks or so: its output FIFO paces it). d_req (a clock, with d_a and
+//   d_info) asks for it, d_take comes when the word is on d_q; in text modes
+//   (d_info) the glyph's row is read next, from the character code and
+//   attribute in that word, and d_take comes when it is on q. Each read
+//   goes first: ACTIVE at once (bank 3 is closed then), READ two clocks
+//   later, PRECHARGE when tRAS lets it; the word 2 + H / 2 + 1 clocks after
+//   the READ.
 //
 // - The general one (CPU memory, the VGA's memory for the CPU, DMA, the ROM
 //   loader): g_req with g_we, g_a, g_be, g_wd and g_len held until g_done
@@ -76,7 +79,10 @@ module sdram #(
 
     input  wire         d_req,
     input  wire  [20:0] d_a,
+    // {text, font A, font B, row}: in text modes the glyph's row too
+    input  wire  [11:0] d_info,
     output logic        d_take,
+    output logic [31:0] d_q,            // the word at d_a (q: the glyph's, text)
 
     input  wire         g_req,
     input  wire         g_we,
@@ -156,6 +162,8 @@ module sdram #(
     logic  [4:0] d_sr;                  // its ACTIVE decided 0-4 clocks ago: READ at 1,
                                         // PRECHARGE at 4 (tRCD, tRAS)
     logic [20:0] d_a_r;
+    logic [11:0] d_info_r;
+    logic        d_glyph;               // the glyph's read is the one under way
     logic  [5:0] dk;
     // (registered: from the clock before's dk; true once more after the
     // display's ACTIVE resets dk, when bank 3 is open and nothing can use it)
@@ -237,6 +245,7 @@ module sdram #(
         if (d_req) begin
             d_pend <= 1;
             d_a_r <= d_a;
+            d_info_r <= d_info;
         end
 
         // The words read
@@ -253,7 +262,24 @@ module sdram #(
                     n_got <= 0;
                 end
             end
-            2'd1: d_take <= 1;
+            2'd1:
+                if (!d_glyph) begin
+                    d_q <= dq;
+                    if (d_info_r[11]) begin
+                        // Text: the glyph's row next, in plane 2 of the
+                        // font the attribute (bit 3) selects, at {map,
+                        // character, row}
+                        logic [2:0] f;
+                        f = dq[11] && d_info_r[10:8] != d_info_r[7:5] ? d_info_r[10:8] : d_info_r[7:5];
+                        d_a_r <= {5'b11111, f[1:0], f[2], dq[7:0], d_info_r[4:0]};
+                        d_pend <= 1;
+                        d_glyph <= 1;
+                    end else
+                        d_take <= 1;
+                end else begin
+                    d_glyph <= 0;
+                    d_take <= 1;
+                end
             default:
                 if (dq != pat(s_got))
                     s_ok <= 0;
@@ -565,6 +591,7 @@ module sdram #(
             d_st <= 0;
             d_sr <= 0;
             d_pend <= 0;
+            d_glyph <= 0;
             h_n <= 0;
             sweep <= 0;
             s_wr <= 1;

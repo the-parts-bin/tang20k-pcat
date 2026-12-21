@@ -641,10 +641,10 @@ struct Keyboard {
 	}
 };
 
-// clk_mem (96 MHz: three a clk, as on the board, from the same PLL: every
-// third rising edge is clk's, evaluated with it, as the bridge's
-// synchronous crossing needs) alongside clk: mem_n counts its half clocks
-// (rising edges even; clk's rising edge at mem_n = 6 * now). The IDDRs: their
+// clk_mem (96 MHz: three a clk, as on the board, from the same PLL: clk's
+// rising edges are every third falling edge of clk_mem, as the PLL's divide
+// by 3 makes them, evaluated with it) alongside clk: mem_n counts its half
+// clocks (rising edges even; clk's rising edge at mem_n = 6 * now + 1). The IDDRs: their
 // falling edge sample of DQ (the controller's, H = 7) comes on sd_q1 after
 // the next rising edge (sd_q0, the rising edge's before it, is garbage
 // here, so that a wrong H shows).
@@ -688,9 +688,14 @@ static void mem_edge(Vpc_sys *d, Sdram &sdram, bool with_clk)
 	} else {
 		// (no logic on clk_mem's falling edge: it is set without an
 		// evaluation, Verilator's record of the clock with it, so
-		// that the next rising edge is seen as one)
+		// that the next rising edge is seen as one; clk's rising edge
+		// with it)
 		d->clk_mem = 0;
 		d->rootp->__Vtrigprevexpr___TOP__clk_mem__0 = 0;
+		if (with_clk) {
+			d->clk = 1;
+			d->eval();
+		}
 	}
 	mem_n++;
 }
@@ -702,12 +707,12 @@ static void mem_until(Vpc_sys *d, Sdram &sdram, uint64_t n)
 }
 
 // clk_vid (25.2 MHz, unrelated to clk) alongside: its edges up to time ps;
-// the monitor and the HDMI check on its rising edges, and the display's
-// fetches timed: clocks from disp_req to disp_valid (the VGA takes up to 5)
+// the monitor and the HDMI check on its rising edges, and the VGA's output
+// FIFO watched: a dot clock with no dot is an underrun (the picture would
+// slip)
 static double vid_t = PS_VID / 3;
 static bool vid_hi = false;
-static uint64_t disp_n, disp_late, disp_hist[16];
-static int disp_wait = -1;
+static uint64_t vid_under, vid_under_first;
 template <class M, class H>
 static void vid_until(Vpc_sys *d, M &mon, H &hdmi, double ps)
 {
@@ -715,26 +720,13 @@ static void vid_until(Vpc_sys *d, M &mon, H &hdmi, double ps)
 	while (vid_t < ps) {
 		vid_hi = !vid_hi;
 		if (vid_hi) {
-			if (disp_wait >= 0) {
-				disp_wait++;
-				if (r0->pc_sys__DOT__disp_valid) {
-					disp_hist[std::min(disp_wait, 15)]++;
-					if (disp_wait > 5) {
-						disp_late++;
-						if (getenv("MDHIST"))
-							printf("late display fetch at clock %llu: %d dot clocks, last controller %d\n",
-							       (unsigned long long)now, disp_wait, md_last);
-					}
-					disp_wait = -1;
-				}
-			}
-			if (r0->pc_sys__DOT__disp_req) {
-				disp_n++;
-				disp_wait = 0;
-			}
 			d->clk_vid = 1;
 			d->eval();
 			vnow++;
+			if (r0->pc_sys__DOT__vid_under && !d->rst) {
+				if (!vid_under++)
+					vid_under_first = now;
+			}
 			mon.step(d);
 			if (!d->rst)
 				hdmi.step(d, true);
@@ -886,9 +878,9 @@ int main(int argc, char **argv)
 			kbd.unpulse(d);
 		else
 			kbd.step(d);
-		mem_until(d, sdram, 6 * now);
+		mem_until(d, sdram, 6 * now + 1);
 		vid_until(d, mon, hdmi, (double)now * PS_CLK);
-		mem_edge(d, sdram, true);           // (clk's rising edge with clk_mem's)
+		mem_edge(d, sdram, true);           // (clk's rising edge with clk_mem's falling one)
 		// (the models see what the rising edge left on the pins)
 		flash.step(d);
 		card.step(d);
@@ -1035,7 +1027,7 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		mem_until(d, sdram, 6 * now + 3);
+		mem_until(d, sdram, 6 * now + 4);
 		vid_until(d, mon, hdmi, ((double)now + 0.5) * PS_CLK);
 		d->clk = 0;
 		d->eval();
@@ -1059,10 +1051,9 @@ int main(int argc, char **argv)
 				printf(" %d:%llu", i, (unsigned long long)md_hist[i]);
 		printf("\n");
 	}
-	printf("display fetches: %llu, %llu late; clocks:", (unsigned long long)disp_n, (unsigned long long)disp_late);
-	for (int i = 0; i < 16; i++)
-		if (disp_hist[i])
-			printf(" %d:%llu", i, (unsigned long long)disp_hist[i]);
+	printf("display: %llu underruns of the VGA's FIFO", (unsigned long long)vid_under);
+	if (vid_under)
+		printf(" (the first at clock %llu)", (unsigned long long)vid_under_first);
 	printf("\n");
 	printf("sdram: %llu reads, %llu writes, %llu refreshes, %llu errors\n", (unsigned long long)sdram.reads,
 	       (unsigned long long)sdram.writes, (unsigned long long)sdram.refreshes,

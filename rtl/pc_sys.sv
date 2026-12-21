@@ -23,8 +23,8 @@ module pc_sys #(
 ) (
     input  wire         clk,            // the machine's (CLK_HZ)
     input  wire         rst,
-    input  wire         clk_vid,        // the dot clock, 25.2 MHz: the VGA's display
-                                        // side, the HDMI output (tmds, vid_*, aud_*)
+    input  wire         clk_vid,        // the dot clock, 25.2 MHz: the VGA's output,
+                                        // the HDMI output (tmds, vid_*, aud_*)
     input  wire         clk_mem,        // the SDRAM controller's (rtl/mem/sdram.sv)
 
     // SDRAM (on clk_mem): the pins' registers, the read data's IDDRs and
@@ -90,6 +90,9 @@ module pc_sys #(
     wire  [1:0] m_len;
     wire [20:0] disp_a;
     wire [31:0] disp_q, mem_q;
+    wire [11:0] disp_info, md_info;
+    wire  [7:0] disp_g;
+    wire [31:0] md_q;
     wire        m_req, m_we, l_req;
     wire [20:0] m_a, l_a;
     wire  [3:0] m_be, l_be;
@@ -119,21 +122,22 @@ module pc_sys #(
     wire rst_v = rst_vs[1];
 
     sdram_bridge bridge (
-        .clk(clk), .rst(rst), .clk_d(clk_vid), .clk_m(clk_mem), .rst_m(rst_m),
+        .clk(clk), .rst(rst), .clk_m(clk_mem), .rst_m(rst_m),
         .req(rom_done ? m_req : l_req), .we(rom_done ? m_we : 1'b1),
         .a(rom_done ? m_a : l_a), .be(rom_done ? m_be : l_be), .wd(rom_done ? m_wd : l_wd),
         .len(rom_done ? m_len : 2'd0),
         .ack(mem_ack), .qv(mem_qv), .q(mem_q),
-        .disp_req(disp_req), .disp_a(disp_a), .disp_valid(disp_valid), .disp_q(disp_q),
+        .disp_req(disp_req), .disp_a(disp_a), .disp_info(disp_info), .disp_valid(disp_valid),
+        .disp_q(disp_q), .disp_g(disp_g),
         .m_greq(mg_req), .m_gwe(mg_we), .m_ga(mg_a), .m_gbe(mg_be), .m_gwd(mg_wd),
         .m_glen(mg_len), .m_gqv(mg_qv), .m_gdone(mg_done), .m_q(mq),
-        .m_dreq(md_req), .m_da(md_a), .m_dtake(md_take)
+        .m_dreq(md_req), .m_da(md_a), .m_dinfo(md_info), .m_dtake(md_take), .m_dq(md_q)
     );
 
     wire [11:0] sdram_sweep;
     sdram #(.CLK_HZ(MEM_HZ), .SWEEP(SDRAM_SWEEP)) ram (
         .clk(clk_mem), .rst(rst_m), .ready(m_ready), .sweep(sdram_sweep),
-        .d_req(md_req), .d_a(md_a), .d_take(md_take),
+        .d_req(md_req), .d_a(md_a), .d_info(md_info), .d_take(md_take), .d_q(md_q),
         .g_req(mg_req), .g_we(mg_we), .g_a(mg_a), .g_be(mg_be), .g_wd(mg_wd), .g_len(mg_len),
         .g_qv(mg_qv), .g_done(mg_done), .q(mq),
         .sd_cmd(sd_cmd), .sd_a(sd_a), .sd_ba(sd_ba), .sd_dqm(sd_dqm),
@@ -324,6 +328,7 @@ module pc_sys #(
     wire        kbd_valid, kbd_ready, mouse_valid, mouse_ready;
     wire  [7:0] kbd_data, mouse_data;
     wire  [1:0] vid_pol;
+    wire        vid_under;              // (for the simulation: the VGA's FIFO ran dry)
     wire        rin_valid, rin_kbd;
     wire [47:0] rin_rpt;
 
@@ -343,14 +348,15 @@ module pc_sys #(
         .mem_req(m_req), .mem_we(m_we), .mem_a(m_a), .mem_be(m_be), .mem_wd(m_wd), .mem_len(m_len),
         .mem_qv(mem_qv && rom_done),
         .mem_ack(mem_ack && rom_done), .mem_q(mem_q),
-        .disp_req(disp_req), .disp_a(disp_a), .disp_valid(disp_valid), .disp_q(disp_q),
+        .disp_req(disp_req), .disp_a(disp_a), .disp_info(disp_info), .disp_valid(disp_valid),
+        .disp_q(disp_q), .disp_g(disp_g),
         .kbd_valid(kbd_valid), .kbd_data(kbd_data), .kbd_ready(kbd_ready),
         .mouse_valid(mouse_valid), .mouse_data(mouse_data), .mouse_ready(mouse_ready),
         .e9_valid(e9_valid), .e9_data(e9_data),
         .uart_rx(uart_rx), .uart_tx(pc_tx), .link_rate(link_rate),
         .rin_valid(rin_valid), .rin_kbd(rin_kbd), .rin_rpt(rin_rpt),
         .vid_hs(vid_hs), .vid_vs(vid_vs), .vid_blank(vid_blank), .vid_rgb(vid_rgb),
-        .vid_pol(vid_pol),
+        .vid_pol(vid_pol), .vid_under(vid_under),
         .hd_sectors(hd_sectors),
         .m_blk_req(b_req), .m_blk_write(b_write), .m_blk_count(b_count), .m_blk_lba(b_lba),
         .m_blk_done(b_done), .m_blk_err(b_err), .m_blk_idle(b_idle),

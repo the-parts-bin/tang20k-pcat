@@ -13,8 +13,13 @@ create_generated_clock -name clk -source [get_pins {pll_video_inst/rpll_inst/CLK
 // (clk_mem declared as 27 * 35 / 9 = 105 MHz for the same reason as clk:
 // what matters is that it meets 96)
 create_generated_clock -name clk_mem -source [get_ports {ext_clk}] -master_clock clk_osc -multiply_by 35 -divide_by 9 [get_pins {pll_main_inst/rpll_inst/CLKOUT}]
-// (clk_cpu: the PLL's CLKOUTD3, clk_mem / 3: 32 MHz, declared as 35)
-create_generated_clock -name clk_cpu -source [get_pins {pll_main_inst/rpll_inst/CLKOUT}] -master_clock clk_mem -divide_by 3 [get_pins {pll_main_inst/rpll_inst/CLKOUTD3}]
+// (clk_cpu: the PLL's CLKOUTD3, clk_mem / 3: 32 MHz, declared as 35. Its
+// rising edges are clk_mem's falling ones, as the board shows (a flip-flop
+// on clk_cpu sampled on both of clk_mem's edges changes between a falling
+// and the next rising edge): the divide by 3 with an even duty cycle comes
+// from both of CLKOUT's edges. Declared aligned to the rising ones, the
+// crossings were timed against the wrong edges and failed on the board.)
+create_generated_clock -name clk_cpu -source [get_pins {pll_main_inst/rpll_inst/CLKOUT}] -master_clock clk_mem -edges {2 5 8} [get_pins {pll_main_inst/rpll_inst/CLKOUTD3}]
 create_generated_clock -name clk_usb -source [get_ports {ext_clk}] -master_clock clk_osc -multiply_by 4 -divide_by 9 [get_pins {pll_main_inst/rpll_inst/CLKOUTD}]
 
 // The clocks meet through synchronisers (rtl/top.sv, rtl/pc_sys.sv,
@@ -22,6 +27,16 @@ create_generated_clock -name clk_usb -source [get_ports {ext_clk}] -master_clock
 // data on their own. clk_mem and clk_cpu (its third) meet synchronously, in
 // the bridge's general port: timed.
 set_clock_groups -asynchronous -group [get_clocks {clk_osc}] -group [get_clocks {clk_tmds clk}] -group [get_clocks {clk_mem clk_cpu}] -group [get_clocks {clk_usb}]
+
+// The bridge's words (rtl/mem/sdram_bridge.sv): read a clock of the reader's
+// or more after they were written, once a register taken from the other
+// clock says they are there
+set_multicycle_path -setup 2 -end -from [get_clocks {clk_mem}] -to [get_regs {sys/bridge/q_*}]
+set_multicycle_path -hold 1 -end -from [get_clocks {clk_mem}] -to [get_regs {sys/bridge/q_*}]
+set_multicycle_path -setup 2 -end -from [get_regs {sys/bridge/disp_q* sys/bridge/disp_g*}] -to [get_clocks {clk_cpu}]
+set_multicycle_path -hold 1 -end -from [get_regs {sys/bridge/disp_q* sys/bridge/disp_g*}] -to [get_clocks {clk_cpu}]
+set_multicycle_path -setup 2 -end -from [get_regs {sys/bridge/m_da* sys/bridge/m_dinfo*}] -to [get_clocks {clk_mem}]
+set_multicycle_path -hold 1 -end -from [get_regs {sys/bridge/m_da* sys/bridge/m_dinfo*}] -to [get_clocks {clk_mem}]
 
 // The serialisers' reset: released once, before there is a picture
 set_false_path -from [get_regs {rst_px_s0}] -to [get_clocks {clk_tmds}]

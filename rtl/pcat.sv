@@ -1,8 +1,8 @@
 // The PC: an AT-class machine with a 386 and a VGA, for the Tang Nano 20K.
 //
-// Two clocks: clk_v, 25.2 MHz, the dot clock, for the VGA's display side
-// alone (its registers and memory are on clk: rtl/video/vga.sv); and clk
-// (CLK_HZ) for everything else, with clock enables:
+// Two clocks: clk_v, 25.2 MHz, the dot clock, for the VGA's output alone (a
+// FIFO's dots through the DAC: rtl/video/vga.sv); and clk (CLK_HZ) for
+// everything else, with clock enables:
 //   PIT   1.193182 MHz  a phase accumulator on clk, exact on average
 //   OPL   3.579545 MHz  the same way
 //
@@ -50,7 +50,7 @@ module pcat #(
     input  wire         clk,
     input  wire         rst,
     input  wire         por,            // power-up only (the link, the logic analyser)
-    input  wire         clk_v,          // the VGA's display side (and disp_*, vid_*)
+    input  wire         clk_v,          // the VGA's output, the dot clock (and vid_*)
     input  wire         rst_v,          // rst on clk_v
 
     // Memory (the SDRAM's general port)
@@ -63,11 +63,13 @@ module pcat #(
     input  wire         mem_ack,
     input  wire         mem_qv,         // a read's word on mem_q
     input  wire  [31:0] mem_q,
-    // The display's fetches
+    // The display's fetches (on clk)
     output wire         disp_req,
     output wire  [20:0] disp_a,
+    output wire  [11:0] disp_info,
     input  wire         disp_valid,
     input  wire  [31:0] disp_q,
+    input  wire   [7:0] disp_g,
 
     // Keyboard bytes (set 1 scan codes) and Microsoft serial mouse bytes
     input  wire         kbd_valid,
@@ -92,6 +94,7 @@ module pcat #(
     output wire         vid_blank,
     output wire  [23:0] vid_rgb,
     output wire   [1:0] vid_pol,
+    output wire         vid_under,      // a dot clock with no dot (the VGA's FIFO empty)
 
     // Disk mailbox, machine side
     input  wire  [27:0] hd_sectors,
@@ -927,15 +930,12 @@ module pcat #(
     wire vid_de, vga_blank;
     assign vid_blank = vga_blank || !vid_de;
 
-    // (its interrupt, from clk_v, to clk)
+    // (its interrupt, on clk)
     wire       vga_irq_v;
-    logic [1:0] vga_irq_s;
-    always_ff @(posedge clk)
-        vga_irq_s <= {vga_irq_s[0], vga_irq_v};
-    assign vga_irq = vga_irq_s[1];
+    assign vga_irq = vga_irq_v;
 
     vga #(.VGA(1), .FIXED(1), .CLK_HZ(CLK_HZ)) vga_card (
-        .clk(clk), .rst(rst), .clk_d(clk_v), .rst_d(rst_v), .dce14(1'b0), .dce16(1'b0), .dce25(1'b1), .dce28(1'b0),
+        .clk(clk), .rst(rst), .clk_d(clk), .rst_d(rst), .clk_o(clk_v), .rst_o(rst_v), .dce14(1'b0), .dce16(1'b0), .dce25(1'b1), .dce28(1'b0),
         .io_wr(io_wr1 && sel_vgai), .io_rd(io_rd && sel_vgai),
         .io_a(port[9:0]), .io_wdata(wr_data), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
         .vse46_wr(1'b0),
@@ -946,7 +946,8 @@ module pcat #(
         .xm_req(xm_req), .xm_we(xm_we), .xm_a(xm_a), .xm_be(xm_be), .xm_wd(xm_wd),
         .xm_ack(xm_ack), .xm_q(mem_q),
         .xm_disp_req(disp_req), .xm_disp_a(vga_disp_a),
-        .xm_disp_valid(disp_valid), .xm_disp_q(disp_q),
+        .xm_disp_info(disp_info), .xm_disp_valid(disp_valid), .xm_disp_q(disp_q),
+        .xm_disp_g(disp_g),
         .sync_pol(vid_pol),
         .irq(vga_irq_v),
         .s3_map(), .s3_cfg(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
@@ -956,6 +957,7 @@ module pcat #(
         .sc_go(), .sc_cur(), .sc_cur_line(), .sc_line(), .sc_beats(), .sc_bank(), .sc_start(),
         .sc_wr(1'b0), .sc_a(9'd0), .sc_cur_wr(1'b0), .sc_d(128'd0),
         .ce(), .hs(vid_hs), .vs(vid_vs), .blank(vga_blank), .de(vid_de), .rgb(vid_rgb),
+        .fx_under(vid_under),
         .test_en(1'b0), .test_a(16'd0), .test_q(),
         .dbg_a(8'd0), .dbg_q()
     );
