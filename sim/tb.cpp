@@ -55,7 +55,7 @@
 #include "Vpc_sys___024root.h"
 #include "verilated.h"
 
-static const double CLK_HZ = 43.875e6;  // clk, the machine's
+static const double CLK_HZ = 50.4e6;  // clk, the machine's
 static const double VID_HZ = 25.2e6;    // clk_vid, the dot clock
 static uint64_t now;        // clocks (clk)
 static uint64_t vnow;       // clk_vid's
@@ -64,7 +64,7 @@ static uint64_t vnow;       // clk_vid's
 
 // ---------------------------------------------------------------------------
 // SDRAM: 4 banks x 2048 rows x 256 columns x 32 bits, on the controller's
-// 96 MHz clock (clk_mem). step() at each rising edge, before it: the command
+// clock (clk_mem, twice clk). step() at each rising edge, before it: the command
 // on the pins is what the edge before left (the SDRAM takes it at this
 // edge, as far as the model goes); it returns the data on DQ around this
 // edge: a READ's word, CAS latency 2, at the second edge after the one that
@@ -641,7 +641,7 @@ struct Keyboard {
 	}
 };
 
-// clk_mem (96 MHz: two a clk, as on the board, clk through a CLKDIV of it:
+// clk_mem (two a clk, as on the board, clk its PLL's CLKOUTD:
 // every other rising edge is clk's, evaluated with it) alongside clk: mem_n
 // counts its half clocks (rising edges even; clk's rising edge at mem_n =
 // 4 * now). The IDDRs: their

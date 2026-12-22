@@ -1,7 +1,7 @@
 // SDRAM controller for the GW2AR-18's embedded 64 Mbit SDRAM (2M x 32:
-// 4 banks x 2048 rows x 256 columns) on its own clock, clk: 96 MHz from
+// 4 banks x 2048 rows x 256 columns) on its own clock, clk: 100.8 MHz from
 // pll_main (rtl/top.sv). Single-word READs and WRITEs (burst length 1), CAS
-// latency 2 (which the chip is rated for up to 100 MHz).
+// latency 2 (which the chip is rated for up to 100 MHz: 0.8% beyond).
 //
 // The machine reaches it through rtl/mem/sdram_bridge.sv; here every port
 // is on clk.

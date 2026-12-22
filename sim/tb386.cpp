@@ -184,14 +184,14 @@ static void tick() {
                 nmi_at = cycles + 100;
         }
     }
-    int upc0 = r->cpu386__DOT__upc;
+    // (an instruction begins: inst, the fetch's or a fused fetch's NEWINST)
+    if (top->inst)
+        insts++;
     top->clk = 1;
     top->eval();
     top->clk = 0;
     top->eval();
     cycles++;
-    if (r->cpu386__DOT__upc == U_FETCH && r->cpu386__DOT__ve && upc0 != U_FETCH)
-        insts++;
 }
 
 static uint32_t eflags_of(Vcpu386___024root *r) {

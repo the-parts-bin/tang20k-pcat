@@ -3,10 +3,7 @@
 set_device GW2AR-LV18QN88C8/I7 -name GW2AR-18C
 
 set cache [expr {[info exists ::env(PC_CACHE)] ? $::env(PC_CACHE) : "cache"}]
-set pcxt $cache/pcxt/rtl
-set kf $pcxt/KFPC-XT/HDL
 foreach f [concat \
-    [lsearch -all -inline -not [glob $kf/KF8253/HDL/*.sv] *_inst.sv] \
     [glob $cache/jtopl/hdl/*.v] \
     [glob rtl/*.sv rtl/*/*.sv rtl/*/*.v]] {
     add_file $f
@@ -17,7 +14,7 @@ add_file top.sdc
 set_option -top_module top
 set_option -output_base_name pcat
 set_option -verilog_std sysv2017
-set_option -include_path "$kf/KF8253/HDL;build/ucode"
+set_option -include_path "build/ucode"
 # Place and route effort (PC_PLACE, PC_ROUTE override them; place option 2
 # met all three clocks where 0 and 1 missed clk_mem or clk_cpu)
 set_option -place_option [expr {[info exists ::env(PC_PLACE)] ? $::env(PC_PLACE) : 2}]

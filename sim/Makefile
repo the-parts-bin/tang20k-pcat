@@ -22,22 +22,19 @@ VFLAGS := --cc --exe --build -j 0 -O3 --x-assign fast --x-initial fast --public-
 N      ?= 1000000
 OPS    ?= $(patsubst %.MOO.gz,%,$(notdir $(wildcard $(SST)/*.MOO.gz)))
 
-PCXT   := $(CACHE)/pcxt/rtl
-KF     := $(PCXT)/KFPC-XT/HDL
 SFLAGS := $(VFLAGS) -Wno-PINCONNECTEMPTY -Wno-PINMISSING -Wno-UNDRIVEN -Wno-TIMESCALEMOD \
           -Wno-EOFNEWLINE -Wno-GENUNNAMED -Wno-UNUSEDGENVAR -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
           -Wno-IMPORTSTAR -Wno-INITIALDLY -Wno-ASCRANGE -Wno-LATCH -Wno-COMBDLY -Wno-WIDTH \
           -Wno-CASEOVERLAP
-KFSRC  := $(foreach c,KF8253,$(filter-out %_inst.sv,$(wildcard $(KF)/$(c)/HDL/*.sv)))
 RTL    := $(ROOT)/rtl/cpu386/cpu386.sv $(ROOT)/rtl/cpu386/optab_rom.sv $(wildcard $(ROOT)/rtl/chipset/*.sv) \
-          $(ROOT)/rtl/serial/serial_link.sv $(KFSRC) $(wildcard $(CACHE)/jtopl/hdl/*.v) \
-          $(ROOT)/rtl/video/vga.sv $(ROOT)/rtl/mem/sdram.sv $(ROOT)/rtl/mem/sdram_bridge.sv $(ROOT)/rtl/rom_loader.sv \
+          $(ROOT)/rtl/serial/serial_link.sv $(wildcard $(CACHE)/jtopl/hdl/*.v) \
+          $(ROOT)/rtl/video/vga.sv $(ROOT)/rtl/video/vga_dac.sv $(ROOT)/rtl/video/vga_fifo_ram.sv $(ROOT)/rtl/mem/sdram.sv $(ROOT)/rtl/mem/sdram_bridge.sv $(ROOT)/rtl/rom_loader.sv \
           $(ROOT)/rtl/storage/sd_card.sv $(ROOT)/rtl/storage/ata_disk.sv \
           $(ROOT)/rtl/serial/uart8250.sv $(ROOT)/rtl/serial/serial_mouse.sv \
           $(ROOT)/rtl/audio/pcm_sampler.sv $(ROOT)/rtl/audio/sb_dsp.sv \
           $(ROOT)/rtl/input/hid_input.sv $(filter-out %/serializer.sv,$(wildcard $(ROOT)/rtl/hdmi/*.sv)) \
           $(ROOT)/rtl/la.sv $(ROOT)/rtl/pcat.sv $(ROOT)/rtl/pc_sys.sv
-INC    := $(foreach c,KF8253,-I$(KF)/$(c)/HDL) -I$(GEN)
+INC    := -I$(GEN)
 ROMS   := $(ROOT)/build/roms.bin
 MS     ?= 3000
 DISK   ?= $(ROOT)/build/freedos.img

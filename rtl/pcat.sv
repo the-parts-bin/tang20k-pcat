@@ -24,9 +24,10 @@
 // reset (rtl/rom_loader.sv); the machine cannot write them.
 //
 // The CPU's memory (all but the VGA's) is behind an 8 KiB cache: direct
-// mapped, a 4-byte SDRAM word a line, write-through. A read that hits takes
-// two clocks; a miss waits for the SDRAM. A write takes two clocks into a
-// queue of four SDRAM words, which the SDRAM empties in the background.
+// mapped, write-through, a miss filling four SDRAM words (the wanted one
+// first, acknowledged as it comes). A read that hits takes two clocks. A
+// write is posted: acknowledged in its first clock while a queue of four
+// SDRAM words has room, which the SDRAM empties in the background.
 //
 // I/O: 00-0F 8237 DMA (rtl/chipset/at_dma.sv: transfers on channel 1, the
 // Sound Blaster's, alone), 20-21 and A0-A1 the
@@ -36,7 +37,8 @@
 // 92 A20 and fast reset, C0-DF the second 8237 (writes ignored: nothing on
 // its channels), 1F0-1F7 and 3F6 the IDE disk (IRQ 14), 220-22F Sound
 // Blaster 2.0 (IRQ 7, DMA 1; 228-229 its OPL2), 388-389 AdLib (OPL2), 2E0-
-// 2E7 the link to the computer at the board's USB serial port, 3B0-3DF VGA,
+// 2E7 the link to the computer at the board's USB serial port (2C0-2C7: the
+// CPU's performance counters, with PERF), 3B0-3DF VGA,
 // 3F8-3FF COM1 (IRQ 4) with a Microsoft serial mouse, E9 and 402-403 the
 // debug ports (their bytes out that link).
 `default_nettype none
@@ -303,7 +305,7 @@ module pcat #(
     // (and for a posted write, which the CPU has left: its address, where
     // it goes, and its data, from the clock after)
     logic [20:0] r_word;
-    logic        r_we, r_ram, r_vmem;
+    logic        r_we, r_ram, r_rom, r_vmem;
     logic  [3:0] r_be;
     logic [23:0] r_pa;
     logic [31:0] r_wd;
@@ -316,11 +318,16 @@ module pcat #(
             r_be <= c_be;
             r_pa <= pa;
             r_ram <= c_ram;
+            r_rom <= c_rom;
             r_vmem <= c_vmem;
         end
         if (wp_v)
             r_wd <= c_wd;
     end
+    // (a read goes to B_CACHE whatever its address; there, from these
+    // registers, RAM and ROM are looked up, the rest goes on: B_IDLE's
+    // decisions wait for no address decode)
+    wire   r_sd = r_ram || r_rom;
     wire   c_hit = ctq == r_word[20:11];
     wire [31:0] c_line = {cq3, cq2, cq1, cq0};
 
@@ -330,7 +337,7 @@ module pcat #(
     b_t          b_st;
     // (B_CACHE's acknowledge for a hit, B_DONE's: from registers only, for
     // the CPU's guesses)
-    assign c_ackg = (b_st == B_CACHE && !c_coll) || b_st == B_DONE;
+    assign c_ackg = (b_st == B_CACHE && !c_coll && r_sd) || b_st == B_DONE;
     // A memory write is posted: acknowledged in its first clock when the
     // write queue has room (from registers and the CPU's decode: not its
     // address); the clock after (wp_v), from the registered request, it
@@ -453,7 +460,7 @@ module pcat #(
             end
             B_CACHE: begin
                 c_rd = c_line;
-                if (!c_coll)
+                if (!c_coll && r_sd)
                     c_ack = c_hit;
             end
             B_FILL: begin
@@ -474,6 +481,13 @@ module pcat #(
         cw_tag_we <= 0;
         io_rd_end <= 0;
 
+        // (B_IDLE: a request's answer for I/O, the VGA, nothing, and its
+        // first lane, every clock, but while a posted write of the VGA's
+        // memory leaves for B_VGA with its own)
+        if (b_st == B_IDLE && !(wp_go && r_vmem)) begin
+            b_rd <= 32'hffffffff;
+            lane <= first_lane;
+        end
         if (b_abort)
             b_st <= B_IDLE;
         else
@@ -496,21 +510,15 @@ module pcat #(
                     cw_tag_we <= 1;
                     dma_inv <= 0;
                 end else if (c_req && !c_inta && !(wp_v && !c_we && c_word[10:0] == r_word[10:0])) begin
-                    b_rd <= 32'hffffffff;
-                    lane <= first_lane;
                     if (c_io)
                         b_st <= B_IO;
-                    else if (c_we)
-                        ;                   // (posted: wp_v; or waits for room)
-                    else if (c_ram || c_rom)
-                        b_st <= B_CACHE;
-                    else if (c_vmem)
-                        b_st <= B_VGA;
-                    else
-                        b_st <= B_DONE;     // nothing there
+                    else if (!c_we)
+                        b_st <= B_CACHE;    // (a write: posted, wp_v; or waits for room)
                 end
             B_CACHE:
-                if (c_coll)
+                if (!r_sd)
+                    b_st <= r_vmem ? B_VGA : B_DONE;    // (B_DONE: nothing there)
+                else if (c_coll)
                     b_st <= B_IDLE;         // (read again: no write this clock)
                 else if (c_hit)
                     b_st <= B_IDLE;
@@ -726,8 +734,6 @@ module pcat #(
     logic [2:0] timer_out;
     logic       kbc_irq, rtc_irq, com1_irq, vga_irq, sb_irq, ide_irq;
     logic       kbc_reset, nmi_mask;
-    wire io_read_n = !io_rd;
-    wire io_write_n = !io_wr;
 
     at_pic pic (
         .clk(clk), .rst(rst),
@@ -755,14 +761,10 @@ module pcat #(
         end
     end
 
-    KF8253 pit (
-        .clock(clk), .reset(rst),
-        .chip_select_n(!(io_cyc && sel_pit)), .read_enable_n(io_read_n),
-        .write_enable_n(io_write_n), .address(port[1:0]),
-        .data_bus_in(wr_data), .data_bus_out(pit_q),
-        .counter_0_clock(timer_clk), .counter_0_gate(1'b1), .counter_0_out(timer_out[0]),
-        .counter_1_clock(timer_clk), .counter_1_gate(1'b1), .counter_1_out(timer_out[1]),
-        .counter_2_clock(timer_clk), .counter_2_gate(pb[0]), .counter_2_out(timer_out[2])
+    at_pit pit (
+        .clk(clk), .rst(rst), .cs(io_cyc && sel_pit), .rd(io_rd), .wr(io_wr),
+        .a(port[1:0]), .wdata(wr_data), .rdata(pit_q),
+        .tclk(timer_clk), .gate({pb[0], 2'b11}), .out(timer_out)
     );
     assign speaker = timer_out[2] && pb[1];
 
@@ -983,7 +985,7 @@ module pcat #(
     );
 
     // =====================================================================
-    // VGA (rtl/video/vga.sv, as tang20k-pcxt has it)
+    // VGA (rtl/video/vga.sv)
 
     logic [7:0] vga_io_q;
     wire vid_de, vga_blank;
@@ -993,13 +995,11 @@ module pcat #(
     wire       vga_irq_v;
     assign vga_irq = vga_irq_v;
 
-    vga #(.VGA(1), .FIXED(1), .CLK_HZ(CLK_HZ)) vga_card (
-        .clk(clk), .rst(rst), .clk_d(clk), .rst_d(rst), .clk_o(clk_v), .rst_o(rst_v), .dce14(1'b0), .dce16(1'b0), .dce25(1'b1), .dce28(1'b0),
+    vga vga_card (
+        .clk(clk), .rst(rst), .clk_o(clk_v), .rst_o(rst_v),
         .io_wr(io_wr1 && sel_vgai), .io_rd(io_rd && sel_vgai),
         .io_a(port[9:0]), .io_wdata(wr_data), .io_rdata(vga_io_q), .io_sel(vga_io_sel),
-        .vse46_wr(1'b0),
-        .mem_wr(mem_wr), .mem_rd(cyc_active && cyc_type == S_MEMR),
-        .mem_lin(1'b0), .mem_a(cyc_addr[19:0]), .mem_a_hi(2'd0),
+        .mem_wr(mem_wr), .mem_rd(cyc_active && cyc_type == S_MEMR), .mem_a(cyc_addr[19:0]),
         .mem_wdata(wr_data), .mem_rdata(vga_mem_q), .mem_sel(vga_mem_sel),
         .mem_rdone(vga_rdone), .mem_wbusy(vga_wbusy),
         .xm_req(xm_req), .xm_we(xm_we), .xm_a(xm_a), .xm_be(xm_be), .xm_wd(xm_wd),
@@ -1009,16 +1009,8 @@ module pcat #(
         .xm_disp_g(disp_g),
         .sync_pol(vid_pol),
         .irq(vga_irq_v),
-        .s3_map(), .s3_cfg(), .s3_bar_wr(1'b0), .s3_bar_d(8'd0),
-        .eng_go(1'b0), .eng_row(19'd0), .eng_be(8'd0), .eng_wd(64'd0), .eng_q(),
-        .vm_go(), .vm_row(), .vm_be(), .vm_wd(),
-        .vr_req(), .vr_row(), .vr_q(64'd0), .vr_done(1'b0), .vr_wait(),
-        .sc_go(), .sc_cur(), .sc_cur_line(), .sc_line(), .sc_beats(), .sc_bank(), .sc_start(),
-        .sc_wr(1'b0), .sc_a(9'd0), .sc_cur_wr(1'b0), .sc_d(128'd0),
-        .ce(), .hs(vid_hs), .vs(vid_vs), .blank(vga_blank), .de(vid_de), .rgb(vid_rgb),
-        .fx_under(vid_under), .fx_low(vid_low),
-        .test_en(1'b0), .test_a(16'd0), .test_q(),
-        .dbg_a(8'd0), .dbg_q()
+        .hs(vid_hs), .vs(vid_vs), .blank(vga_blank), .de(vid_de), .rgb(vid_rgb),
+        .fx_under(vid_under), .fx_low(vid_low)
     );
 
     // =====================================================================

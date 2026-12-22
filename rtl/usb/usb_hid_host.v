@@ -1,5 +1,5 @@
 // From https://github.com/nand2mario/usb_hid_host (commit 678b013, Apache 2.0:
-// see usb_hid_host.LICENSE). Needs exactly 12 MHz. m9b changes:
+// see rtl/usb/LICENSE). Needs exactly 12 MHz. m9b changes:
 //   - Two ports, one engine: the microcode engine (ukp) runs one port at a
 //     time and switches at the microcode's frame wait (see ukp below).
 //     Device types are per port; the descriptor and report buffers are

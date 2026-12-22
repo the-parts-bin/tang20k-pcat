@@ -1,8 +1,9 @@
-// A microcoded 80386, written from scratch for logic size.
+// A microcoded 80386, written from scratch (docs/cpu386.md).
 //
 // Everything the instruction set does is microcode (ucode/*.u, assembled by
-// tools/uasm.py into ucode.hex and optab.hex): the hardware is a register
-// transfer machine that runs one microinstruction a clock.
+// tools/uasm.py into the ROM images and the opcode table, optab.hex): the
+// hardware is a register transfer machine that completes up to one
+// microinstruction a clock.
 //
 // Datapath:
 //  - The register file is one block RAM of 128 x 32 bits: the eight general
@@ -10,31 +11,38 @@
 //    base, limit, attributes), GDTR, IDTR, CR2, CR3, the debug registers and
 //    microcode temporaries. Its registered output is the operand register R:
 //    "R = RF[x]" in one microinstruction gives R in the next. Byte writes
-//    use its byte enables, so AL..BH need no read-modify-write.
-//  - One 32-bit ALU: add/subtract, logic, a shift by one bit (the shifts,
-//    rotates, multiplication and division are microcode loops on it), sign
-//    extension. Flags are computed for an 8, 16 or 32-bit result.
+//    use its byte enables, so AL..BH need no read-modify-write. A copy of
+//    the general registers in LUT RAM is a second read port (T at once for
+//    register-register operations, the stack pointer).
+//  - One 32-bit ALU: add/subtract, logic, a shift by one bit, sign
+//    extension, a division step; a barrel shifter (one rotator and masks)
+//    and a DSP multiplier. Flags for an 8, 16 or 32-bit result.
 //  - T (a temporary), MDR (memory data), ADDR (a linear address), FP (the
 //    linear address of the next instruction byte: CS base + EIP) and CNT
-//    (a loop counter) are the only other 32-bit registers.
-//  - The bus is a byte at a time: a 1, 2 or 4-byte access is that many
-//    request/acknowledge cycles, each byte going straight into its lane of
-//    MDR (no aligner). Instruction bytes come the same way, from FP.
+//    (a loop counter) are the other registers. The segment bases and limits
+//    are shadowed in LUT RAM for the linear address and the limit check.
+//  - Instructions come from an 8-byte prefetch queue (aligned dwords in the
+//    bus's idle clocks), paging through a 256-entry TLB in a block RAM.
 //
-// Microsequencer: the microcode ROM (block RAM) is addressed by the next
-// microaddress; a jump, call (three return addresses), return, conditional
-// end of instruction, a jump into a table by a field of the instruction, and
-// the dispatch of the opcode through a 512-entry table (block RAM, read as the
-// opcode byte arrives). A microinstruction with a memory access waits for it;
-// all of its other register writes happen when it completes.
+// Microsequencer: two stages, D (the microinstruction the ROM has read,
+// the next microaddress guessed) and E (the microinstruction done); see
+// below. A jump, call (three return addresses), return, conditional end of
+// instruction, a jump into a table by a field of the instruction, and the
+// dispatch of the opcode through a 512-entry table (read ahead, with the
+// byte at FP). An instruction's last microinstruction may dispatch the
+// next one itself (a fused fetch). A microinstruction with a memory access
+// waits for it; all of its other register writes happen when it completes.
 //
-// Bus: m_req with m_we, m_io, m_code, m_addr, m_wdata held until m_ack (a
-// clock), which brings a read's byte on m_rdata. The request may change in the
-// clock after m_ack. m_ack comes in a request's second clock or later (an
-// interrupt acknowledge's may come in its first); m_wdata is there from the
-// request's second clock (a register: the bus takes it no sooner). m_abort,
-// in a data request's second clock, withdraws it: the bus does nothing with
-// it (the CPU has gone on: a segment limit fault).
+// Bus: 32 bits, a dword's address and byte enables. m_req with m_we, m_io,
+// m_code, m_addr, m_be, m_wdata held until m_ack (a clock), which brings a
+// read's dword on m_rdata. The request may change in the clock after m_ack.
+// m_ack comes in a request's second clock or later (an interrupt
+// acknowledge's may come in its first); m_wdata is there from the request's
+// second clock (a register: the bus takes it no sooner). m_abort, in a data
+// request's second clock, withdraws it: the bus does nothing with it (the
+// CPU has gone on: a segment limit fault). m_ackg and m_ackw are guesses
+// from the bus's registers (an acknowledge likely now; a write's, posted),
+// for D's guesses: wrong ones cost a clock, not correctness.
 `default_nettype none
 
 module cpu386 #(
@@ -89,10 +97,10 @@ module cpu386 #(
     // addressing mode), which the ROM reads as the microinstruction moves
     // on. The second (E, uw at upc, a register) does what one
     // microinstruction a clock did before the stages: operands, the ALU, the
-    // writes, memory, the conditions and the next microaddress (npc). When
-    // npc is not the microinstruction in D (a taken conditional jump, a
-    // wrong guess, a fault, a trap), D's is dropped and the ROM reads npc:
-    // a clock lost.
+    // writes, memory, the conditions and the next microaddress. When that
+    // is not the microinstruction in D (a taken conditional jump, a wrong
+    // guess, a fault, a trap), D's is dropped and the ROM reads E's: a
+    // clock lost.
     logic [11:0] upc, upcd;
     wire  [71:0] uw;            // the microinstruction in E (UWIDTH bits)
     logic [71:0] uwd;           // in D
@@ -109,7 +117,7 @@ module cpu386 #(
     assign uwd = ubank ? uw1 : uw0;
     assign uw = uwe;
 
-    logic [11:0] npc, npd;
+    logic [11:0] npd;
     wire         adv;           // E's microinstruction completes this clock
     wire         adv_w;         // and its register writes happen (no failed check)
     // E goes elsewhere than D's microinstruction (or traps): D's is dropped
@@ -118,14 +126,12 @@ module cpu386 #(
     // E takes D's microinstruction
     wire         e_take = !ve || adv || utrap;
     logic [31:0] ke;                    // E's constant K, extended in D
-    logic        fuse_pe;               // (D's guess that E's end fuses its fetch)
     wire         fuse_d;                // (that guess, below)
     wire         d_fuseg;               // (and D's end guessed to fuse)
     // A fetch's bytes for the ALU (A = MDR in a fetch): selected in D, at
     // FP as D expects it (fpe), if they are in the queue then (fve); else
     // E selects them, a clock later (fval_r)
     logic [31:0] fval_e, fval_r;
-    logic  [3:0] fpe;
     logic        fve, f_late;
     wire  [31:0] fval_d;
     wire         fv_d;
@@ -141,7 +147,9 @@ module cpu386 #(
     wire  [7:0] bs_d = 8'd1 << d_bsrc;
     wire  [31:0] kd = d_k[16] ? {d_k[15:0], 16'hffff} : {{16{d_k[15]}}, d_k[15:0]};
 
-    wire [11:0] ua = rst ? U_RESET : redirect ? npc : npd;
+    wire [11:0] ua;                     // (below, with the sequencing)
+    logic        flt_r;                 // (a fault's clock was the last: below)
+    wire         flt_now;
     always_ff @(posedge clk) begin
         if (rst || e_take) begin
             uw0 <= urom0[ua[10:0]];
@@ -153,17 +161,20 @@ module cpu386 #(
             uwe <= uwd;
             upc <= upcd;
             ke <= kd;
-            fuse_pe <= d_fuseg;
+            nf_step_r <= d_fetch ? {1'b0, d_mlast} + 3'd1 : {2'b00, d_fuseg};
             fval_e <= fval_d;
-            fpe <= fp_nf;
-            fve <= fv_d;
+            // (and FP is where D expected: E's step, as it moves on, the
+            // one guessed; not a jump's)
+            fve <= fv_d && (adv && is_fetch && !code_fault ? {1'b0, mlast} + 3'd1 == nf_step :
+                            adv_w && u_dest == DST_FP ? 1'b0 :
+                            fuse ? nf_step == 3'd1 : nf_step == 3'd0);
             as_e <= as_d;
             bs_e <= bs_d;
         end
         if (rst)
             ve <= 1'b0;
         else if (e_take)
-            ve <= !redirect;
+            ve <= !redirect && !flt_now && !flt_r;
     end
 
     // Opcode dispatch table: {lockable, entry} (rtl/cpu386/optab_rom.sv: its
@@ -311,9 +322,8 @@ module cpu386 #(
     wire [8:0] rs = ea_full ? {6'b100000, modrm_e[2:0]} : seldec(u_rsel);
     wire [8:0] ws = seldec(u_wsel);
     wire [31:0] y;                          // ALU result
-    wire [31:0] yw = !rd_fwd ? y :
-                     u_aop == ALU_SXB ? {{24{mdr_rd[7]}}, mdr_rd[7:0]} & wmask :
-                     u_aop == ALU_SXW ? {{16{mdr_rd[15]}}, mdr_rd[15:0]} & wmask : mdr_rd & wmask;
+    // (a read forwarded past the ALU is one of the result's terms, y)
+    wire [31:0] yw = y;
     wire [31:0] rf_wd = {yw[31:16], ws[7] ? yw[7:0] : yw[15:8], yw[7:0]};
     wire  [3:0] rf_be = w8 ? (ws[7] ? 4'b0010 : 4'b0001) : w16 ? 4'b0011 : 4'b1111;
 
@@ -329,8 +339,6 @@ module cpu386 #(
                     rf[ws[6:0]][8*i +: 8] <= rf_wd[8*i +: 8];
         end
     end
-
-    wire [31:0] r = rd_eip0 ? eip0 : {rq[31:8], rhi_q ? rq[15:8] : rq[7:0]};
 
     // A second read port for the general registers: a copy in LUT RAM,
     // read at ModRM's reg field (Z wide) by calleat into T, the other
@@ -365,16 +373,30 @@ module cpu386 #(
     // ---------------------------------------------------------------------
     // ALU
 
-    // The operation, with those taken from the instruction resolved
-    logic [4:0] op;
-    always_comb begin
-        case (u_aop)
-            ALU_OPALU: op = {2'b00, opcode[5:3]};
-            ALU_OPGRP: op = {2'b00, modrm[5:3]};
-            ALU_OPSH:  op = {2'b11, modrm[5:3]};
-            default:   op = u_aop;
+    // The operation, with those taken from the instruction resolved:
+    // registered as E takes its microinstruction, from D's and the opcode
+    // and ModRM bytes as they will be then (they change only as E advances)
+    function automatic logic [4:0] opres(input logic [4:0] aop, input logic [7:0] opc,
+                                         input logic [7:0] mrm);
+        case (aop)
+            ALU_OPALU: return {2'b00, opc[5:3]};
+            ALU_OPGRP: return {2'b00, mrm[5:3]};
+            ALU_OPSH:  return {2'b11, mrm[5:3]};
+            default:   return aop;
         endcase
-    end
+    endfunction
+    logic [4:0] op;
+    wire        fuse;                   // (below)
+    wire  [7:0] opcode_n = adv && (u_cap == CAP_LDOP || fuse) ? fbyte : opcode;
+    wire  [7:0] modrm_n = adv && u_cap == CAP_LDMODRM ? fbyte : modrm;
+    always_ff @(posedge clk)
+        if (e_take)
+            op <= opres(d_aop, opcode_n, modrm_n);
+`ifdef VERILATOR
+    always @(posedge clk)
+        if (ve && op != opres(u_aop, opcode, modrm))
+            $display("check: op registered %0d, decoded %0d (uaddr %h)", op, opres(u_aop, opcode, modrm), upc);
+`endif
 
     // An operation from the instruction that is CMP writes no register
     wire cmp_nowb = (u_aop == ALU_OPALU || u_aop == ALU_OPGRP) && op == ALU_CMP;
@@ -399,20 +421,62 @@ module cpu386 #(
     // The operands (the constant K taken from D's microinstruction: kd, a
     // register in E)
     // (selected by one-hot selects decoded in D: an AND-OR)
-    wire        f_ok = fve && fp[3:0] == fpe;
+    wire        f_ok = fve;
     wire [31:0] fv = f_ok ? fval_e : fval_r;
     always_ff @(posedge clk) begin
         fval_r <= fval;
         f_late <= ve && is_fetch && avail > {2'b00, mlast} && !e_take;
     end
-    wire [31:0] a = ({32{as_e[0]}} & r) | ({32{as_e[1]}} & t) | ({32{as_e[2]}} & mdr) |
+    // R is kept apart: it comes from the register file's block RAM, late
+    // (its clock to out some 2.3 ns), the other terms and every select from
+    // registers. R joins each operand in its last LUT (rterm: the word read,
+    // or AH-BH in the low byte); EIP0 (rd_eip0) is an early term of its own.
+    // (those selects registered whole: {EIP0, R's high byte, R}, from
+    // what as_e, bs_e, rd_eip0 and rhi_q will be)
+    logic [2:0] sel_ra, sel_rb;
+    wire        as0_n = e_take ? as_d[0] : as_e[0];
+    wire        bs0_n = e_take ? bs_d[0] : bs_e[0];
+    wire        re_n = adv && rs[8] ? rs[6:0] == 7'd46 : rd_eip0;
+    wire        rh_n = adv && rs[8] ? rs[7] : rhi_q;
+    // (and B's own, for the adder: R scaled (ADDSC; one of four, none for
+    // no index), its high byte, inverted (a subtraction))
+    logic [3:0] rsc_q;
+    logic       rhib_q, isub_q;
+    wire  [4:0] op_nx = e_take ? opres(d_aop, opcode_n, modrm_n) : op;
+    wire  [7:0] sib_nx = adv && u_cap == CAP_LDSIB ? fbyte : sib;
+    wire        addsc_nx = op_nx == ALU_ADDSC;
+    wire        rb_nx = bs0_n && !re_n;
+    always_ff @(posedge clk) begin
+        sel_ra <= {as0_n && re_n, as0_n && !re_n && rh_n, as0_n && !re_n};
+        sel_rb <= {bs0_n && re_n, bs0_n && !re_n && rh_n, bs0_n && !re_n};
+        rsc_q <= {4{rb_nx && !(addsc_nx && sib_nx[5:3] == 3'd4)}} &
+                 (addsc_nx ? 4'b0001 << sib_nx[7:6] : 4'b0001);
+        rhib_q <= rb_nx && rh_n && !addsc_nx;
+        isub_q <= op_nx == ALU_SUB || op_nx == ALU_SBB || op_nx == ALU_CMP || op_nx == ALU_DIVSTEP;
+    end
+`ifdef VERILATOR
+    always @(posedge clk)
+        if (ve && (sel_ra != {as_e[0] && rd_eip0, as_e[0] && !rd_eip0 && rhi_q, as_e[0] && !rd_eip0} ||
+                   sel_rb != {bs_e[0] && rd_eip0, bs_e[0] && !rd_eip0 && rhi_q, bs_e[0] && !rd_eip0}))
+            $display("check: R's registered selects wrong (uaddr %h)", upc);
+`endif
+    wire        r_a = sel_ra[0], r_b = sel_rb[0];
+    // (sel: R; hi: its high byte in the low byte)
+    function automatic logic [31:0] rterm(input logic [31:0] q, input logic sel, input logic hi);
+        return {q[31:8] & {24{sel}}, (q[7:0] & {8{sel && !hi}}) | (q[15:8] & {8{hi}})};
+    endfunction
+    wire [31:0] a_k /* synthesis syn_keep=1 */ =
+                    ({32{sel_ra[2]}} & eip0) | ({32{as_e[1]}} & t) | ({32{as_e[2]}} & mdr) |
                     ({32{as_e[3]}} & fv) | ({32{as_e[4]}} & fp) | ({32{as_e[5]}} & flags_w) |
                     ({32{as_e[6]}} & addr) | ({32{as_e[7]}} & cr0_w);
-    wire [31:0] b = ({32{bs_e[0]}} & r) | ({32{bs_e[1]}} & t) | ({32{bs_e[2]}} & mdr) |
+    wire [31:0] b_k /* synthesis syn_keep=1 */ =
+                    ({32{sel_rb[2]}} & eip0) | ({32{bs_e[1]}} & t) | ({32{bs_e[2]}} & mdr) |
                     ({32{bs_e[3]}} & ke) | ({32{bs_e[4]}} & (os32 ? 32'd4 : 32'd2)) |
                     ({32{bs_e[5]}} & {29'd0, zbytes}) |
                     ({32{bs_e[6]}} & (df ? -{29'd0, zbytes} : {29'd0, zbytes})) |
                     {31'd0, bs_e[7]};
+    wire [31:0] a = a_k | rterm(rq, r_a, sel_ra[1]);
+    wire [31:0] b = b_k | rterm(rq, r_b, sel_rb[1]);
 
     // The most significant bit of a value at the width
     function automatic logic msb(input logic [31:0] v);
@@ -421,11 +485,33 @@ module cpu386 #(
 
     wire is_sub  = op == ALU_SUB || op == ALU_SBB || op == ALU_CMP || op == ALU_DIVSTEP;
     wire mdr_msb = msb(mdr);
-    wire [31:0] a2 = op == ALU_DIVSTEP ? {a[30:0], mdr_msb} : a;
+    // (DIVSTEP: A shifted in from MDR; its A is T, never R: R's term off)
+    wire        divst = op == ALU_DIVSTEP;
+    wire [31:0] a_k2 /* synthesis syn_keep=1 */ = divst ? {a_k[30:0], mdr_msb} : a_k;
+    wire [31:0] a2 = a_k2 | rterm(rq, r_a && !divst, sel_ra[1] && !divst);
     // (ADDSC: B scaled by the SIB byte's factor, for an address's index)
     // (no index, 4: nothing; the 386's scaled base, the quirk, is the
-    // microcode's)
-    wire [31:0] b2 = is_sub ? ~b : op == ALU_ADDSC ? (sib[5:3] == 3'd4 ? 32'd0 : b << sib[7:6]) : b;
+    // microcode's); subtraction: B inverted. R's terms, one a scale, with
+    // their selects early; the inversion in the same last LUT.
+    wire        addsc = op == ALU_ADDSC;
+    wire        noidx = addsc && sib[5:3] == 3'd4;
+    // (ADDSC's B is R, the microcode's only use: its other terms are 0)
+    wire [31:0] b_k2 = b_k;
+`ifdef VERILATOR
+    always @(posedge clk)
+        if (ve && addsc && b_k != 32'd0)
+            $display("check: ADDSC with B not R (uaddr %h)", upc);
+`endif
+    wire  [3:0] r_sc = rsc_q;
+`ifdef VERILATOR
+    always @(posedge clk)
+        if (ve && (rsc_q != ({4{r_b && !noidx}} & (addsc ? 4'b0001 << sib[7:6] : 4'b0001)) ||
+                   rhib_q != (sel_rb[1] && !addsc) || isub_q != is_sub))
+            $display("check: B's registered selects wrong (uaddr %h)", upc);
+`endif
+    wire [31:0] b2 = (b_k2 | rterm(rq, r_sc[0], rhib_q) | ({32{r_sc[1]}} & {rq[30:0], 1'b0}) |
+                      ({32{r_sc[2]}} & {rq[29:0], 2'b00}) | ({32{r_sc[3]}} & {rq[28:0], 3'b000})) ^
+                     {32{isub_q}};
     wire        cin = op == ALU_ADC ? cf : op == ALU_SBB ? ~cf :
                       (op == ALU_SUB || op == ALU_CMP || op == ALU_DIVSTEP);
     wire [32:0] sum = {1'b0, a2} + {1'b0, b2} + {32'd0, cin};
@@ -560,9 +646,23 @@ module cpu386 #(
             default:   yo = 32'd0;
         endcase
     end
-    wire [31:0] yr = ({32{c_sum}} & sum[31:0]) | ({32{c_bsh}} & bres) |
-                     ({32{c_sh}} & (is_left || op == ALU_DIVSTEP ? shl : shr)) | yo;
-    assign y = yr & wmask;
+    // (a read forwarded to its register, rd_fwd: its data instead, the
+    // operation's result being unused)
+    wire [31:0] rdv = u_aop == ALU_SXB ? {{24{mdr_rd[7]}}, mdr_rd[7:0]} :
+                      u_aop == ALU_SXW ? {{16{mdr_rd[15]}}, mdr_rd[15:0]} : mdr_rd;
+    // (the sum and the barrel shift, the latest, join the rest in the last
+    // LUT, with their selects, by the width's bytes, early)
+    // (DIVSTEP: the sum or A shifted, by the quotient bit, from the
+    // carry: a term of its own, that choice in the last LUT)
+    wire [31:0] y_rest /* synthesis syn_keep=1 */ =
+                    (({32{op[4:3] == 2'b11 && !rd_fwd}} & (is_left ? shl : shr)) |
+                     ({32{!rd_fwd}} & yo) | ({32{rd_fwd}} & rdv)) & wmask;
+    wire        c_sumd = c_sum && op != ALU_DIVSTEP;
+    wire [31:0] s_sum = {32{c_sumd && !rd_fwd}} & wmask;
+    wire [31:0] s_bsh = {32{c_bsh && !rd_fwd}} & wmask;
+    wire [31:0] s_div = {32{op == ALU_DIVSTEP && !rd_fwd}} & wmask;
+    assign y = y_rest | (s_sum & sum[31:0]) | (s_bsh & bres) |
+               (s_div & (div_q ? sum[31:0] : shl));
 
     // Flags of the result
     wire is_arith = op == ALU_ADD || op == ALU_ADC || op == ALU_SUB || op == ALU_SBB ||
@@ -572,8 +672,17 @@ module cpu386 #(
                     (op == ALU_BSH && bop[2:1] == 2'b00);
     wire is_shift = op[4:3] == 2'b11 || is_bsh;
     wire y_msb = msb(y);
-    // (zero per byte of the unmasked result, then by the width)
-    wire z0 = yr[7:0] == 8'd0, z1 = yr[15:8] == 8'd0, z23 = yr[31:16] == 16'd0;
+    // (a shift's result as y has it, for OF without the result's
+    // multiplexer: the shifter's, or a forwarded read's)
+    wire [31:0] ysf = rd_fwd ? rdv : (is_left || op == ALU_DIVSTEP ? shl : shr);
+    // (zero per byte of the unmasked result, then by the width; a sum's
+    // from its operands, without the carry chain: a2 + b2 + cin is 0 where
+    // each bit's a2 ^ b2 is the carry in, the bit below's a2 | b2)
+    wire [31:0] ze = ~((a2 ^ b2) ^ {a2[30:0] | b2[30:0], cin});
+    wire [31:0] yns = ({32{c_bsh}} & bres) | ({32{c_sh}} & (is_left || op == ALU_DIVSTEP ? shl : shr)) | yo;
+    wire z0 = c_sum ? &ze[7:0] : yns[7:0] == 8'd0;
+    wire z1 = c_sum ? &ze[15:8] : yns[15:8] == 8'd0;
+    wire z23 = c_sum ? &ze[31:16] : yns[31:16] == 16'd0;
     wire y_zf = w8 ? z0 : w16 ? z0 && z1 : z0 && z1 && z23;
     wire y_pf = ~^y[7:0];
     logic y_cf, y_of;
@@ -589,8 +698,8 @@ module cpu386 #(
         end else if (is_shift) begin
             y_cf = sh_out;
             case (op)
-                ALU_ROL, ALU_RCL, ALU_SHL, ALU_SAL: y_of = y_msb ^ sh_out;
-                ALU_ROR, ALU_RCR: y_of = y_msb ^ (w8 ? y[6] : w16 ? y[14] : y[30]);
+                ALU_ROL, ALU_RCL, ALU_SHL, ALU_SAL: y_of = msb(ysf) ^ sh_out;
+                ALU_ROR, ALU_RCR: y_of = msb(ysf) ^ (w8 ? ysf[6] : w16 ? ysf[14] : ysf[30]);
                 ALU_SHR: y_of = msb(a);
                 default: y_of = 1'b0;
             endcase
@@ -658,9 +767,10 @@ module cpu386 #(
     wire [32:0] fp_ld = {1'b0, flim} - {1'b0, fp};
     wire [32:0] fp_bd = {1'b0, fp} - {1'b0, sbase[1]};
     wire        fp_over = fp_ld[32] || fp_bd[32];
-    wire  [2:0] chk_seg = chk_j ? 3'd1 : seg;
     wire  [1:0] mlast_c = chk_j ? 2'd0 : mlast;
-    wire [32:0] lim_d = {1'b0, slim[chk_seg]} - {1'b0, t};
+    // (the limit read at seg, and at CS apart: the read waits for no decode)
+    wire [31:0] slim_s = slim[seg], slim_cs = slim[1];
+    wire [32:0] lim_d = {1'b0, chk_j ? slim_cs : slim_s} - {1'b0, t};
     // The access of msz+1 bytes faults if the offset is above the limit or
     // within msz below it
     wire lim_fault = lim_d[32] ||
@@ -876,9 +986,47 @@ module cpu386 #(
     wire [11:0] fvec = utrap ? U_TLBMISS : code_fault ? U_GPFAULT :
                        chk_j || u_misc == M_CHKFP ? U_GPFAULT : U_LIMFAULT;
     wire        flt  = chk_fault || code_fault || utrap;
-    assign npc = flt ? fvec : takes ? tgt : upc1;
+    // A fault or trap goes to its handler two clocks later, from registers
+    // (flt_r, fvec_r), off the ROM's address: E takes D's microinstruction
+    // as nothing in its clock, and the one D reads then
+    logic [11:0] fvec_r;
+    assign flt_now = ve && flt;
+    always_ff @(posedge clk) begin
+        flt_r <= !rst && flt_now;
+        if (flt_now)
+            fvec_r <= fvec;
+    end
     wire        mis_t = tgt != upcd, mis_n = upc1 != upcd;
-    assign redirect = ve && (utrap || (adv && (flt || (takes ? mis_t : mis_n))));
+    // The ROM's address, which matters only when E takes D's: E's
+    // condition, from the ALU, chooses last, and whether E advances, from
+    // the bus, not at all
+    // (built so: the address if the sequencing goes elsewhere, ua_t, and
+    // if it falls through or always goes, ua_1; then the condition's
+    // choice, and that from the ALU's fast conditions (cv_fast, late) in
+    // the last LUT: an address for each of its values, kept apart)
+    wire        seq_c = u_seq == SEQ_JMP || u_seq == SEQ_CALL || u_seq == SEQ_RET ||
+                        u_seq == SEQ_END;
+    wire        seq_1 = u_seq == SEQ_MW || u_seq == SEQ_DISP || u_seq == SEQ_TRET;
+    wire [11:0] ua_t = rst ? U_RESET : flt_r ? fvec_r : !ve ? npd : mis_t ? tgt : npd;
+    wire [11:0] ua_f = rst ? U_RESET : flt_r ? fvec_r : !ve ? npd : mis_n ? upc1 : npd;
+    wire [11:0] ua_1 = seq_1 ? ua_t : ua_f;
+    // (ct = fast ? cv_fast ^ inverted : ct_e)
+    wire        ct_fast = !u_ku && c_alu && !slow;
+    wire        ct_e = u_ku || ((c_alu ? ct_slow : cv) ^ u_cond[7]);
+    wire [11:0] ua_c1 /* synthesis syn_keep=1 */ =
+                    seq_c && (ct_fast ? !u_cond[7] : ct_e) ? ua_t : ua_1;
+    wire [11:0] ua_c0 /* synthesis syn_keep=1 */ =
+                    seq_c && (ct_fast ? u_cond[7] : ct_e) ? ua_t : ua_1;
+    assign ua = cv_fast ? ua_c1 : ua_c0;
+`ifdef VERILATOR
+    // (simulation: the same, written plainly)
+    wire [11:0] ua_chk = rst ? U_RESET : flt_r ? fvec_r : !ve ? npd :
+                         takes ? (mis_t ? tgt : npd) : (mis_n ? upc1 : npd);
+    always @(posedge clk)
+        if (ua != ua_chk)
+            $display("check: ua %h, %h written plainly (uaddr %h)", ua, ua_chk, upc);
+`endif
+    assign redirect = ve && adv && (takes ? mis_t : mis_n);
 
     always_ff @(posedge clk) begin
         if (adv) begin
@@ -897,7 +1045,7 @@ module cpu386 #(
 
     // D's guess: the next microinstruction, or a jump's or call's target
     // when it is unconditional, a return's (the return stack as it is), the
-    // trap handler's return. E's npc corrects it.
+    // trap handler's return. E's next microaddress corrects it.
     // An instruction's end: the next one's entry (a fused fetch: its byte
     // in the queue and table entry there now) or the fetch; a dispatch: the
     // table's entry; a call by the addressing mode (callea): ModRM's (its
@@ -907,15 +1055,16 @@ module cpu386 #(
     // (FP as a fetch in E leaves it, if it completes: the guess is used
     // only when it does; not a jump's, from the ALU; a fused fetch's at an
     // unconditional end)
-    wire  [3:0] fp_nf = ve && is_fetch ? fp[3:0] + {2'b0, mlast} + 4'd1 :
-                        ve && fuse_pe ? fp[3:0] + 4'd1 :
-                        fp[3:0];
+    // (the step from a register: decoded in D as E's microinstruction was
+    // there, with the operand size as it was then; a guess: fve checks it)
+    logic [2:0] nf_step_r;
+    wire  [2:0] nf_step = ve ? nf_step_r : 3'd0;
+    wire  [3:0] fp_nf = fp[3:0] + {1'b0, nf_step};
     // The queue's bytes from fp_nf on, nfb(j): the queue turned by FP (from
     // registers), then the step E's fetch takes (0, 1, 2 or 4: late, from
     // its width) chooses, last
     wire [127:0] pq_two = {pqv, pqv};
     wire  [63:0] pq_rot = pq_two[8 * fp[2:0] +: 64];
-    wire   [2:0] nf_step = ve && is_fetch ? {1'b0, mlast} + 3'd1 : {2'b00, ve && fuse_pe};
     function automatic logic [7:0] nfb(input int j);
         case (nf_step)
             3'd0:    return pq_rot[8 * (j % 8) +: 8];
@@ -1030,8 +1179,19 @@ module cpu386 #(
     wire        pq_room = pq_d > 4'd8 || pq_d <= 4'd4;
     // An instruction byte beyond CS's limit: #GP
     wire [31:0] fp_last = fp + {30'd0, mlast};
-    wire [32:0] flim_d = {1'b0, flim} - {1'b0, fp_last};
-    wire code_fault = is_fetch && flim_d[32];
+    // (beyond the limit: flim < FP + mlast, as 32 bits; from flim - FP,
+    // registers only, and mlast, late, in a small compare after)
+    wire [32:0] flim_d = {1'b0, flim} - {1'b0, fp};
+    wire        fp_wrap = &fp[31:2] && {1'b0, fp[1:0]} + {1'b0, mlast} > 3'd3;
+    wire code_fault = is_fetch && (fp_wrap ? flim[31:2] == 30'd0 && flim[1:0] < fp_last[1:0] :
+                                   flim_d[32] || (flim_d[31:2] == 30'd0 && flim_d[1:0] < mlast));
+`ifdef VERILATOR
+    // (simulation: the same, written plainly)
+    wire [32:0] flim_chk = {1'b0, flim} - {1'b0, fp_last};
+    always @(posedge clk)
+        if (ve && code_fault != (is_fetch && flim_chk[32]))
+            $display("check: code_fault differs from flim < FP + mlast (uaddr %h)", upc);
+`endif
     wire mem_act  = ve && u_mem != 3'd0 && !chk_fault && !code_fault;
     // (no fetch-limit check on the data path: a fetch is no bus access)
     wire mem_data = ve && u_mem != 3'd0 && !is_fetch && !chk_fault;
@@ -1046,11 +1206,13 @@ module cpu386 #(
     // queue, its table entry read already, and nothing moves FP now
     // (not when TF may change now: the next instruction's NEWINST takes TF
     // for the single-step trap after it, the new value)
-    wire fuse_ok = !is_fetch && u_dest != DST_FP && u_dest != DST_FLAGS &&
+    // (nor on a condition from the ALU's result: the fusion's registers
+    // would wait for it; those ends are a loop's or a string's last)
+    wire fuse_ok = !is_fetch && u_dest != DST_FP && u_dest != DST_FLAGS && !c_alu &&
                    u_misc != M_HALT && u_misc != M_LDFLIM && u_misc != M_INTFL &&
                    u_misc != M_INTFL_P && u_misc != M_TFTCLR && fp_safe && avail != 4'd0 &&
                    opt_v && opt_a == {1'b0, fbyte};
-    wire fuse    = adv && u_seq == SEQ_END && ct && !irq_pend && fuse_ok && !chk_fault;
+    assign fuse  = adv && u_seq == SEQ_END && ct && !irq_pend && fuse_ok && !chk_fault;
     wire newinst = (adv && u_misc == M_NEWINST) || fuse;
 
     // Data accesses: one or two dword cycles (dk), byte enables, data
@@ -1078,8 +1240,27 @@ module cpu386 #(
     function automatic logic perm(input logic u, input logic w, input logic d);
         return !(user && !u) && !(is_wr && user && !w) && !(is_wr && !d);
     endfunction
-    wire cur_hit = cur_v && cur_vpn == la[31:12] && perm(cur_u, cur_w, cur_d);
-    wire tq_hit  = tlb_q[35] && tlb_q[34:23] == la[31:20] && perm(tlb_q[2], tlb_q[1], tlb_q[0]);
+    // Whether a + b is in page k, without the sum's carry chain: with the
+    // sum's bits k's, bit i's carry in is a ^ b ^ k and its carry out
+    // a & b | (a | b) & ~k; those must agree, from the low 12 bits' carry
+    function automatic logic sum_in_page(input logic [31:0] a, input logic [31:0] b,
+                                         input logic [19:0] k);
+        logic [12:0] lo;
+        logic [19:0] x, y;
+        lo = {1'b0, a[11:0]} + {1'b0, b[11:0]};
+        x = a[31:12] ^ b[31:12] ^ k;
+        y = (a[31:12] & b[31:12]) | ((a[31:12] | b[31:12]) & ~k);
+        return x == {y[18:0], lo[12]};
+    endfunction
+    wire cur_page = dk ? cur_vpn == la_hi[29:10] :
+                    chk_lim ? sum_in_page(sbase[seg], t, cur_vpn) : cur_vpn == addr[31:12];
+    wire cur_hit = cur_v && cur_page && perm(cur_u, cur_w, cur_d);
+    // (the TLB's word is compared in the lookup's second clock, lk, with
+    // the address registered: E's microinstruction waits, the same)
+    logic [31:0] la_q;
+    always_ff @(posedge clk)
+        la_q <= la;
+    wire tq_hit  = tlb_q[35] && tlb_q[34:23] == la_q[31:20] && perm(tlb_q[2], tlb_q[1], tlb_q[0]);
     wire d_need  = mem_data && pg_on && !cur_hit;
     // (the request goes out before the segment's limit check is known: a
     // failed check withdraws it the clock after, m_abort, and the bus does
@@ -1088,7 +1269,7 @@ module cpu386 #(
     wire d_req   = mem_rq && (!pg_on || cur_hit);
     // A fetch that waits on a prefetch the TLB could not translate: the
     // miss handler, for the dword at pf_pp
-    wire f_trap  = mem_act && is_fetch && !fetch_ok && pf_miss;
+    wire f_trap  = mem_act && is_fetch && avail <= {2'b00, mlast} && pf_miss;
     assign utrap = ve && ((d_need && lk && !tq_hit) || f_trap);
 
     // The prefetcher: a dword when the queue has room and the bus is free,
@@ -1125,7 +1306,7 @@ module cpu386 #(
         lkc <= !rst && lkc_go && !(d_need && !lk);
         if (d_need && lk && tq_hit) begin
             cur_v <= 1'b1;
-            cur_vpn <= la[31:12];
+            cur_vpn <= la_q[31:12];
             {cur_pfn, cur_u, cur_w, cur_d} <= tlb_q[22:0];
         end
         if (lkc && tqc_hit) begin
@@ -1144,7 +1325,7 @@ module cpu386 #(
             pf_miss <= 1'b1;
         if (utrap) begin
             tret <= upc;
-            tla <= f_trap ? pf_pp : la;
+            tla <= f_trap ? pf_pp : la_q;
             tw <= !f_trap && is_wr;
             tu <= f_trap ? ucode_l : user;
             phys <= 1'b1;

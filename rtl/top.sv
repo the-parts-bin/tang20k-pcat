@@ -1,15 +1,21 @@
 // The PC on the Tang Nano 20K (GW2AR-LV18QN88C8/I7): the board's clocks and
 // pins around rtl/pc_sys.sv.
 //
-// Clocks: pll_video makes 126 MHz from the 27 MHz oscillator, the TMDS
+// Clocks: the reference is 25.2 MHz from the board's MS5351 clock
+// generator, its output 1 (pin 11; off as shipped: set it once per board in
+// the BL616's console, `pll_clk O1=25200K -s`, or with tang20k-fw's
+// tools/tang20k_clk.py set 1 25.2M --save: github.com/the-parts-bin/
+// tang20k-fw), not the 27 MHz oscillator,
+// from which no PLL makes 100.8 MHz (27 * 56 / 15: a 1.8 MHz PFD, below
+// the 3 MHz minimum). pll_video makes 126 MHz from it, the TMDS
 // serialisers' fast clock; clk, 25.2 MHz, is that through a CLKDIV / 5 (the
 // serialisers' parallel clock has to be their fast clock divided): the dot
 // clock, for the VGA's output and the HDMI output. pll_main makes clk_mem,
-// 87.75 MHz, the SDRAM controller's (rtl/mem/sdram.sv; and the embedded
-// SDRAM's clock pin's); clk_cpu, the machine's, is clk_mem through a CLKDIV
-// / 2 (43.875 MHz), its edges on clk_mem's rising ones, as the timing tools
-// know (the m20's way: the PLL's own divide by 3 rises on CLKOUT's falling
-// edges, which they don't). The USB host core's 12 MHz is pll_video's
+// 100.8 MHz, the SDRAM controller's (rtl/mem/sdram.sv; and the embedded
+// SDRAM's clock pin's); clk_cpu, the machine's, is the PLL's CLKOUTD, clk_mem
+// / 2 (50.4 MHz, twice the dot clock), its edges on clk_mem's rising ones (the board's phase probe:
+// the PLL's divide by 3 and a CLKDIV / 2 lag, which the timing tools don't
+// know). The USB host core's 12 MHz is pll_video's
 // divide by 3 (42 MHz) through a CLKDIV / 3.5. The
 // machine and the SDRAM controller cross synchronously
 // (rtl/mem/sdram_bridge.sv); the dot clock and the USB core's through
@@ -24,7 +30,7 @@
 `default_nettype none
 
 module top (
-    input  wire        ext_clk,     // 27 MHz oscillator
+    input  wire        clk_ref,     // 25.2 MHz, the MS5351's output 1 (see above)
     input  wire        reset,       // button S1, active high
     input  wire        dump,        // button S2 (not used)
     input  wire        rxd,         // serial port (the BL616's USB): the PC's link,
@@ -75,7 +81,7 @@ module top (
     wire clk_tmds, clk_v42, clk, clk_mem, clk_cpu, clk_usb, lock_video, lock_main;
 
     pll_video pll_video_inst (.clkout(clk_tmds), .clkoutd3(clk_v42), .lock(lock_video),
-                              .clkin(ext_clk));
+                              .clkin(clk_ref));
     // (the USB core's 12 MHz: 42 / 3.5)
     CLKDIV #(.DIV_MODE("3.5"), .GSREN("false")) usb_div (
         .HCLKIN(clk_v42), .RESETN(1'b1), .CALIB(1'b0), .CLKOUT(clk_usb)
@@ -84,7 +90,7 @@ module top (
         .HCLKIN(clk_tmds), .RESETN(1'b1), .CALIB(1'b0), .CLKOUT(clk)
     );
     pll_main pll_main_inst (.clkout(clk_mem), .clkoutd(clk_cpu), .clkoutd3(),
-                             .lock(lock_main), .clkin(ext_clk));
+                             .lock(lock_main), .clkin(clk_ref));
 
 
     // Reset for a few milliseconds after power-up and the button's release
@@ -192,7 +198,7 @@ module top (
     // (the logic analyser, LA, for debugging builds: about 850 LUTs, 930
     // registers and 4 block RAMs; the performance counters, PERF, about
     // 1250 LUTs)
-    pc_sys #(.STATUS(0), .LA(0), .PERF(0), .CLK_HZ(43_875_000), .MEM_HZ(87_750_000)) sys (
+    pc_sys #(.STATUS(0), .LA(0), .PERF(0), .CLK_HZ(50_400_000), .MEM_HZ(100_800_000)) sys (
         .clk(clk_cpu), .rst(rst), .clk_vid(clk), .clk_mem(clk_mem),
         .sd_cmd(sd_cmd), .sd_a(O_sdram_addr), .sd_ba(O_sdram_ba), .sd_dqm(O_sdram_dqm),
         .sd_dq_out(dq_out), .sd_dq_oe(dq_oe), .sd_q0(dq_q0), .sd_q1(dq_q1),
@@ -239,11 +245,11 @@ module top (
         beat <= beat + 1'b1;
     // A second's light for each USB device found (a port's type from none)
     logic [3:0] typ_d = 0;
-    logic [24:0] usb_t = 0;
+    logic [25:0] usb_t = 0;
     always_ff @(posedge clk_cpu) begin
         typ_d <= typ_s2;
         if ((typ_s2[1:0] != 2'd0 && typ_d[1:0] == 2'd0) || (typ_s2[3:2] != 2'd0 && typ_d[3:2] == 2'd0))
-            usb_t <= 25'd43_875_000;   // (a second of clk_cpu)
+            usb_t <= 26'd50_400_000;   // (a second of clk_cpu)
         else if (usb_t != 0)
             usb_t <= usb_t - 1'b1;
     end

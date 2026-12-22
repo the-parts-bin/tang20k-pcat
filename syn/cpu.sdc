@@ -1,1 +1,1 @@
-create_clock -name clk -period 20 -waveform {0 10} [get_ports {ext_clk}]
+create_clock -name clk -period 18 -waveform {0 9} [get_ports {ext_clk}]

@@ -26,7 +26,7 @@ fetch-sst:
 	sim/fetch.sh
 
 $(VGABIOS) $(BIOS):
-	scripts/fetch.sh pcxt jtopl martypc bios/BIOS-bochs-legacy
+	scripts/fetch.sh jtopl martypc bios/BIOS-bochs-legacy
 
 roms: build/roms.bin
 # (the BIOS waits for a write to finish as it does for a read: patchbios.py)

@@ -9,8 +9,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [ ! -d cache/pcxt ] || [ ! -d cache/jtopl ]; then
-    scripts/fetch.sh pcxt jtopl
+if [ ! -d cache/jtopl ]; then
+    scripts/fetch.sh jtopl
 fi
 make -s -C sim ucode
 mkdir -p build
@@ -38,11 +38,11 @@ sed -n '/3. Resource Usage Summary/,/4. I\/O Bank Usage Summary/p' impl/pnr/pcat
 python3 -I - <<'PY'
 import html, re
 t = html.unescape(re.sub(r"<[^>]*>", " ", open("impl/pnr/pcat_tr_content.html", errors="ignore").read()))
-m = re.search(r"Max Frequency Summary:(.*?)No timing paths", t, re.S)
+m = re.search(r"Max Frequency Summary:(.*?)(?:No timing paths|Total Negative Slack)", t, re.S)
 rows = re.findall(r"\d+\s+(\S+)\s+([\d.]+)\(MHz\)\s+([\d.]+)\(MHz\)", m.group(1)) if m else []
-# (clk, clk_mem and clk_cpu are declared above their real 25.2, 96 and 24
+# (clk, clk_mem and clk_cpu are declared above their real 25.2, 100.8 and 50.4
 # MHz in top.sdc, for better placement: they must meet the real frequencies)
-REAL = {"clk": 25.2, "clk_mem": 87.75, "clk_cpu": 43.875}
+REAL = {"clk": 25.2, "clk_mem": 100.8, "clk_cpu": 50.4}
 bad = False
 for name, want, got in rows:
     need = REAL.get(name, float(want))

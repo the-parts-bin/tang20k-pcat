@@ -57,23 +57,45 @@ module at_rtc #(
         endcase
     endfunction
 
-    (* syn_ramstyle = "distributed_ram" *) logic [7:0] nv [0:127];   // (LUT RAM: a block RAM is too dear for 128 bytes)
+    // (one block RAM, a Gowin SP given explicitly; in LUT RAM it was 16
+    // RAM16 cells, some 100 of the logic, and their read multiplexer)
     logic [7:0] fill = 8'd0;            // (bit 7: done)
     logic [15:0] fill_sum = 16'd0;
     logic [6:0] idx;
-    logic [7:0] nv_q;
+    wire  [7:0] nv_q;                   // the byte at idx (the clock after)
     wire  [6:0] fa = fill[6:0];
     wire  [7:0] fv = fa == 7'h2e ? fill_sum[15:8] : fa == 7'h2f ? fill_sum[7:0] : nv_init(fa);
-    always_ff @(posedge clk) begin
+    wire        nv_we = !fill[7] || (sel && wr && a0 && idx >= 7'h0e);
+    wire  [6:0] nv_a = !fill[7] ? fa : idx;
+    wire  [7:0] nv_d = !fill[7] ? fv : wdata;
+    always_ff @(posedge clk)
         if (!fill[7]) begin
-            nv[fa] <= fv;
             if (fa >= 7'h10 && fa <= 7'h2d)
                 fill_sum <= fill_sum + 16'(fv);
             fill <= fill + 1'b1;
-        end else if (sel && wr && a0 && idx >= 7'h0e)
-            nv[idx] <= wdata;
-        nv_q <= nv[idx];
-    end
+        end
+`ifdef VERILATOR
+    logic [7:0] nv [0:127];
+    logic [7:0] nv_r;
+    always_ff @(posedge clk)
+        if (nv_we) begin
+            nv[nv_a] <= nv_d;
+            nv_r <= nv_d;               // (the block RAM's normal write mode)
+        end else
+            nv_r <= nv[nv_a];
+    assign nv_q = nv_r;
+`else
+    wire [31:0] nv_do;
+    SP #(
+        .READ_MODE(1'b0), .WRITE_MODE(2'b00), .BIT_WIDTH(8),
+        .BLK_SEL(3'b000), .RESET_MODE("SYNC")
+    ) nv (
+        .DO(nv_do), .DI({24'd0, nv_d}), .BLKSEL(3'b000),
+        .AD({4'b0000, nv_a, 3'b000}), .WRE(nv_we), .CLK(clk),
+        .CE(1'b1), .OCE(1'b1), .RESET(1'b0)
+    );
+    assign nv_q = nv_do[7:0];
+`endif
 
     // The clock (binary inside)
     logic [5:0] sec, min;

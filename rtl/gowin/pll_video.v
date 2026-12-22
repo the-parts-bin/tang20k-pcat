@@ -1,7 +1,8 @@
 // The video PLL for the GW2AR-18 (Tang Nano 20K), written by hand from
 // Gowin's rPLL template (UG286):
 //
-//   clkout = 27 * 14 / 3 = 126 MHz (VCO 1008 MHz): the TMDS bit clock's
+//   clkout = 25.2 * 5 = 126 MHz (VCO 1008 MHz; clkin the board's MS5351,
+//            output 1, 25.2 MHz: see top.sv): the TMDS bit clock's
 //            half (the serialisers take both edges); the machine's 25.2 MHz
 //            clock, the VGA's dot clock, is this through a CLKDIV / 5 in
 //            top.sv.
@@ -36,11 +37,11 @@ rPLL rpll_inst (
     .DUTYDA({gw_gnd,gw_gnd,gw_gnd,gw_gnd}),
     .FDLY({gw_gnd,gw_gnd,gw_gnd,gw_gnd})
 );
-defparam rpll_inst.FCLKIN = "27";
+defparam rpll_inst.FCLKIN = "25.2";
 defparam rpll_inst.DYN_IDIV_SEL = "false";
-defparam rpll_inst.IDIV_SEL = 2;
+defparam rpll_inst.IDIV_SEL = 0;
 defparam rpll_inst.DYN_FBDIV_SEL = "false";
-defparam rpll_inst.FBDIV_SEL = 13;
+defparam rpll_inst.FBDIV_SEL = 4;
 defparam rpll_inst.DYN_ODIV_SEL = "false";
 defparam rpll_inst.ODIV_SEL = 8;
 defparam rpll_inst.PSDA_SEL = "0000";

@@ -1,9 +1,10 @@
 // The main PLL for the GW2AR-18 (Tang Nano 20K), written by hand from
 // Gowin's rPLL template (UG286), as m20's pll_main:
 //
-//   clkout  = 27 * 13 / 4 = 87.75 MHz (VCO 702 MHz, PFD 6.75 MHz): the
+//   clkout  = 25.2 * 4 = 100.8 MHz (VCO 806.4 MHz, PFD 25.2 MHz; clkin
+//             the board's MS5351, output 1, pin 11: see top.sv): the
 //             SDRAM controller and the SDRAM's clock pin (rtl/mem/sdram.sv);
-//   clkoutd = clkout / 2 = 43.875 MHz: the machine (rtl/pc_sys.sv)
+//   clkoutd = clkout / 2 = 50.4 MHz: the machine (rtl/pc_sys.sv)
 //   clkoutd3: unused
 module pll_main (clkout, clkoutd, clkoutd3, lock, clkin);
 output clkout;
@@ -31,11 +32,11 @@ rPLL rpll_inst (
     .DUTYDA({gw_gnd,gw_gnd,gw_gnd,gw_gnd}),
     .FDLY({gw_gnd,gw_gnd,gw_gnd,gw_gnd})
 );
-defparam rpll_inst.FCLKIN = "27";
+defparam rpll_inst.FCLKIN = "25.2";
 defparam rpll_inst.DYN_IDIV_SEL = "false";
-defparam rpll_inst.IDIV_SEL = 3;
+defparam rpll_inst.IDIV_SEL = 0;
 defparam rpll_inst.DYN_FBDIV_SEL = "false";
-defparam rpll_inst.FBDIV_SEL = 12;
+defparam rpll_inst.FBDIV_SEL = 3;
 defparam rpll_inst.DYN_ODIV_SEL = "false";
 defparam rpll_inst.ODIV_SEL = 8;
 defparam rpll_inst.PSDA_SEL = "0000";

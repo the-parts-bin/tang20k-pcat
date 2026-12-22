@@ -10,10 +10,10 @@
 `default_nettype none
 
 module pc_sys #(
-    parameter int CLK_HZ = 43_875_000,  // clk
+    parameter int CLK_HZ = 50_400_000,  // clk
     parameter bit LA = 1,               // the logic analyser (rtl/pcat.sv)
     parameter bit PERF = 1,             // the performance counters (rtl/pcat.sv)
-    parameter int MEM_HZ = 87_750_000,  // clk_mem
+    parameter int MEM_HZ = 100_800_000,  // clk_mem
     parameter bit HDMI_AUDIO = 1,
     parameter logic [23:0] FLASH_BASE = 24'h100000,
     parameter string UCODE0 = "ucode0.hex",

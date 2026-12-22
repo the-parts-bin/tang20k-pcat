@@ -24,7 +24,8 @@ module cpu_top (
         .clk(ext_clk), .rst(rst),
         .m_req(m_req), .m_we(m_we), .m_io(m_io), .m_code(m_code), .m_inta(), .m_addr(m_addr),
         .m_be(m_be),
-        .m_wdata(m_wdata), .m_ack(m_ack), .m_rdata(m_rdata),
+        .m_wdata(m_wdata), .m_abort(), .m_ack(m_ack), .m_rdata(m_rdata),
+        .m_ackg(1'b0), .m_ackw(1'b0),   // (no acknowledge guesses: a clock more a guess)
         .intr(1'b0), .nmi(1'b0), .halted(halted)
     );
 

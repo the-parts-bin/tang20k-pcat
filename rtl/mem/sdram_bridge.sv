@@ -1,8 +1,8 @@
-// Between the machine (clk) and the SDRAM controller (clk_m, 96 MHz,
+// Between the machine (clk) and the SDRAM controller (clk_m, 100.8 MHz,
 // rtl/mem/sdram.sv).
 //
-// clk_m is twice clk (clk through a CLKDIV, rtl/top.sv: their rising edges
-// together), and the two cross synchronously, timed (top.sdc: one clock
+// clk_m is twice clk (clk is pll_main's CLKOUTD, rtl/top.sv: their rising
+// edges together), and the two cross synchronously, timed (top.sdc: one clock
 // group): a path from one to the other has a clk_m period.
 //
 // - The general port, on clk. req with we, a, be, wd and len, held

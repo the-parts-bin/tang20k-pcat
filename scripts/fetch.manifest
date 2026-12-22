@@ -1,6 +1,6 @@
 # Third-party material kept out of this repository, pinned here.
 # scripts/fetch.sh downloads each entry into the cache directory (default:
-# cache/); THIRD_PARTY.md says what each is and how it is licensed.
+# cache/); the comments say what each is and how it is licensed.
 #
 #   name   git   <url>  <commit> [paths]  clone pinned to a commit (git
 #                                         verifies it); with paths (comma
@@ -8,10 +8,6 @@
 #   name   file  <url>  <sha256>          single file, checked against its sha256
 #
 # Entries are fetched into cache/<name>/ (git) or cache/<name> (file).
-
-# PCXT_MiSTer: the KFPC-XT chipset chips (MIT): the 8253 and 8237; our changes in
-# scripts/patches/pcxt
-pcxt   git   https://github.com/MiSTer-devel/PCXT_MiSTer.git  efce7775a2ed748cf2ee93ef22ceb7d1a05955c4  rtl/KFPC-XT/HDL
 
 # jtopl (GPL-3.0): the OPL2 of the AdLib
 jtopl  git   https://github.com/jotego/jtopl.git  7ac0c819ad274e208206f2acccbbde80aa06ed1a  hdl
@@ -22,13 +18,3 @@ bios/BIOS-bochs-legacy file  https://raw.githubusercontent.com/bochs-emu/Bochs/7
 
 # MartyPC (MIT) carries the Bochs VGABIOS (LGPL-2.1)
 martypc git   https://github.com/dbalsom/martypc.git  05c0d088e84ad6bbfac9b3f0d051e7eadefd9f44  install/media/roms/VGA
-
-# FreeDOS (GPL-2.0) for the test disk image (tools/dosimg): the 8086 kernel,
-# FreeCOM, and the kernel's sources for its boot sector
-freedos/ke2046_86f16.zip file  https://github.com/FDOS/kernel/releases/download/ke2046/ke2046_86f16.zip 3fc4adb1f693526089df3d46a6512f2c2201d6cffdda40eac4b99d666dcd356a
-freedos/command086.zip file  https://github.com/FDOS/freecom/releases/download/com086/command.zip b0cbfc65f58a2f0f2b88f172bf2a99a306b761ed5b10edcc668f9f047cf42f68
-fdkernel git   https://github.com/FDOS/kernel.git  d6791add2043c9d7b584d840a8ffaf8829fd2bdc  boot
-# CuteMouse 2.1b4 (the mouse driver) and MEM 1.12, from the FreeDOS 1.4
-# repository (GPL-2.0)
-freedos/ctmouse.zip file  https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/repositories/1.4/base/ctmouse.zip fd47069fb3d9559604dcaef34ca4f3705a7f2f2cff3e4b205e361b79f10a8200
-freedos/mem.zip file  https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/repositories/1.4/base/mem.zip ec98eb5e7afa15f587e0f85f4a748611c398cbe88bf571b17e6341532b9b746d
